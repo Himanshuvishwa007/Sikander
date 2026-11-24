@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.venv
+
+# Environments & Secrets
+environments/.env.dev.local
+environments/.env.test.local
+environments/.env.prod.local
+*.pem
+*.key
+
+# Logs & Data
+*.log
+bot.log
+
+# OS
+.DS_Store
+Thumbs.db

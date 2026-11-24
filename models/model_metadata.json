@@ -1,0 +1,61 @@
+{
+  "model_type": "LightGBM Classifier",
+  "objective": "Meta-Labeling (Triple-Barrier TP/SL outcome prediction)",
+  "features": [
+    "rsi",
+    "adx",
+    "atr_pct",
+    "vwap_delta_atr",
+    "upper_dist_atr",
+    "lower_dist_atr",
+    "band_width_pct",
+    "ema_fast_dist_atr",
+    "ema_slow_dist_atr",
+    "ema_macro_dist_atr",
+    "ema_slope_norm",
+    "side_code"
+  ],
+  "feature_importances": {
+    "ema_slope_norm": 0.0953,
+    "adx": 0.0826,
+    "lower_dist_atr": 0.0485,
+    "upper_dist_atr": 0.034,
+    "ema_fast_dist_atr": 0.0289,
+    "vwap_delta_atr": 0.0136,
+    "band_width_pct": 0.0136,
+    "rsi": 0.0043,
+    "atr_pct": 0.0026,
+    "ema_slow_dist_atr": 0.0,
+    "ema_macro_dist_atr": 0.0,
+    "side_code": -0.0068
+  },
+  "cv_performance": [
+    {
+      "fold": 1,
+      "accuracy": 0.7586206896551724,
+      "precision": 0.35294117647058826,
+      "auc": 0.8117913832199546
+    },
+    {
+      "fold": 2,
+      "accuracy": 0.5689655172413793,
+      "precision": 0.13043478260869565,
+      "auc": 0.595
+    },
+    {
+      "fold": 3,
+      "accuracy": 0.8448275862068966,
+      "precision": 0.7777777777777778,
+      "auc": 0.661525974025974
+    }
+  ],
+  "sample_count": 235,
+  "target_positive_rate": 0.18723404255319148,
+  "hyperparameters": {
+    "n_estimators": 75,
+    "max_depth": 3,
+    "num_leaves": 7,
+    "learning_rate": 0.03,
+    "class_weight": "balanced"
+  }
+}

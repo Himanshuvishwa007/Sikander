@@ -1,0 +1,18 @@
+{
+  "total_candles": 4179,
+  "total_signals_buy": 204,
+  "total_signals_sell": 68,
+  "total_trades": 53,
+  "winning_trades": 11,
+  "losing_trades": 42,
+  "win_rate_pct": 20.75,
+  "gross_profit_usdt": 66.8697,
+  "gross_loss_usdt": 89.4838,
+  "total_fees_usdt": 9.8882,
+  "net_pnl_usdt": -32.502599999999994,
+  "profit_factor": 0.75,
+  "initial_balance": 1000.0,
+  "current_balance": 67.5,
+  "return_on_capital_pct": -93.25,
+  "updated_at": "2026-11-22T17:29:43.156608"
+}

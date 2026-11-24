@@ -170,9 +170,13 @@ def train_and_export_meta_model():
     """Trains Gradient Boosted Meta-Classifier and writes models/meta_model.joblib and metadata."""
     cfg = BaseConfig()
     candle_files = [
-        os.path.join(REPO_ROOT, "data", "ethusdt_5m_nov08_nov22.json"),
-        os.path.join(REPO_ROOT, "data", "ethusdt_5m_oct27_nov10.json")
+        os.path.join(REPO_ROOT, "data", "ethusdt_5m_6months.json")
     ]
+    if not os.path.exists(candle_files[0]):
+        candle_files = [
+            os.path.join(REPO_ROOT, "data", "ethusdt_5m_nov08_nov22.json"),
+            os.path.join(REPO_ROOT, "data", "ethusdt_5m_oct27_nov10.json")
+        ]
     
     df = extract_meta_dataset(candle_files, cfg)
     if len(df) < 20:

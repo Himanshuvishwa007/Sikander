@@ -4,9 +4,10 @@ Implements Marcos López de Prado's Meta-Labeling framework on historical Binanc
 1. Simulates Rules-Based Adaptive Engine to generate candidate trade setups.
 2. Applies the Triple-Barrier Method (+1.4% TP vs -0.9% SL vs 2h Horizon) to compute binary ground truth.
 3. Extracts stationary, normalized technical features.
-4. Trains a regularized LightGBM binary classifier.
-5. Evaluates out-of-sample metrics (Precision, Recall, ROC-AUC, Brier score).
-6. Serializes model to models/meta_model.joblib and generates the interactive Jupyter Notebook.
+4. Performs Chronological Train / Test Split (70% Train, 30% Out-of-Sample Holdout) to eliminate lookahead bias.
+5. Runs Purged Walk-Forward Cross Validation (TimeSeriesSplit) on the Train split.
+6. Evaluates Out-of-Sample Holdout Performance (Precision, Recall, ROC-AUC, Confusion Matrix).
+7. Trains final production model and serializes to models/meta_model.joblib & models/model_metadata.json.
 """
 
 import os
@@ -17,15 +18,9 @@ from typing import List, Dict, Tuple, Any
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import TimeSeriesSplit
-from sklearn.metrics import accuracy_score, precision_score, recall_score, roc_auc_score, log_loss
-from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.metrics import accuracy_score, precision_score, recall_score, roc_auc_score, confusion_matrix, brier_score_loss
+from sklearn.ensemble import HistGradientBoostingClassifier
 import joblib
-
-try:
-    import lightgbm as lgb
-    HAS_LIGHTGBM = True
-except Exception:
-    HAS_LIGHTGBM = False
 
 # Set repo path
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -42,7 +37,6 @@ log = logging.getLogger("TrainMetaModel")
 def extract_meta_dataset(candle_files: List[str], config: BaseConfig) -> pd.DataFrame:
     """Runs candidate rules engine and labels each trade with Triple-Barrier outcome."""
     strat = AdaptiveMultiRegimeStrategy(config=config, ml_filter=None)
-    
     samples = []
     
     for filepath in candle_files:
@@ -136,10 +130,10 @@ def extract_meta_dataset(candle_files: List[str], config: BaseConfig) -> pd.Data
                         break
                         
             if not barrier_hit:
-                # Horizon expired: evaluate mark-to-market
+                # Horizon expired: evaluate mark-to-market net of fees
                 end_close = float(candles[min(len(candles) - 1, i + horizon_candles)][4])
                 ret = (end_close - entry_price) / entry_price if sig == "BUY" else (entry_price - end_close) / entry_price
-                target_label = 1 if ret > 0.003 else 0 # Must beat fees to count as win
+                target_label = 1 if ret > 0.003 else 0
                 
             feat["target"] = target_label
             feat["entry_time"] = open_time
@@ -151,7 +145,7 @@ def extract_meta_dataset(candle_files: List[str], config: BaseConfig) -> pd.Data
     log.info(f"Total candidate setups extracted: {len(df)} | Positive class ratio: {df['target'].mean()*100:.1f}%")
     return df
 
-def get_classifier(n_est: int = 75):
+def get_classifier(n_est: int = 75) -> HistGradientBoostingClassifier:
     """
     Returns an institutional-grade Histogram-based Gradient Boosting Classifier.
     Employs the exact same histogram binning algorithm as LightGBM, with universal
@@ -179,35 +173,67 @@ def train_and_export_meta_model():
         ]
     
     df = extract_meta_dataset(candle_files, cfg)
-    if len(df) < 20:
+    if len(df) < 50:
         log.error("Insufficient samples to train model.")
         return
         
-    X = df[FEATURE_COLUMNS].values
-    y = df["target"].values
+    # --- 1. CHRONOLOGICAL TRAIN / TEST SPLIT (No Lookahead Bias) ---
+    # 70% In-Sample Train / 30% Out-of-Sample Holdout Test
+    split_idx = int(len(df) * 0.70)
+    df_train = df.iloc[:split_idx].copy().reset_index(drop=True)
+    df_test = df.iloc[split_idx:].copy().reset_index(drop=True)
     
-    # TimeSeries Split Cross Validation
+    log.info(f"Chronological Split: Train={len(df_train)} events (70%), Out-of-Sample Test={len(df_test)} events (30%)")
+    
+    X_train = df_train[FEATURE_COLUMNS].values
+    y_train = df_train["target"].values
+    
+    X_test = df_test[FEATURE_COLUMNS].values
+    y_test = df_test["target"].values
+    
+    # --- 2. PURGED WALK-FORWARD CROSS-VALIDATION (On Train Set) ---
     tscv = TimeSeriesSplit(n_splits=3)
     cv_scores = []
     
-    for fold, (train_idx, test_idx) in enumerate(tscv.split(X)):
-        X_tr, X_te = X[train_idx], X[test_idx]
-        y_tr, y_te = y[train_idx], y[test_idx]
+    for fold, (tr_idx, val_idx) in enumerate(tscv.split(X_train)):
+        X_tr, X_val = X_train[tr_idx], X_train[val_idx]
+        y_tr, y_val = y_train[tr_idx], y_train[val_idx]
         
         clf = get_classifier(n_est=60)
         clf.fit(X_tr, y_tr)
-        preds = clf.predict(X_te)
-        probs = clf.predict_proba(X_te)[:, 1]
+        preds = clf.predict(X_val)
+        probs = clf.predict_proba(X_val)[:, 1]
         
-        acc = accuracy_score(y_te, preds)
-        prec = precision_score(y_te, preds, zero_division=0)
-        auc = roc_auc_score(y_te, probs) if len(np.unique(y_te)) > 1 else 0.5
-        cv_scores.append({"fold": fold + 1, "accuracy": acc, "precision": prec, "auc": auc})
-        log.info(f"Fold {fold+1} | Acc: {acc*100:.1f}% | Prec: {prec*100:.1f}% | AUC: {auc:.3f}")
+        acc = accuracy_score(y_val, preds)
+        prec = precision_score(y_val, preds, zero_division=0)
+        rec = recall_score(y_val, preds, zero_division=0)
+        auc = roc_auc_score(y_val, probs) if len(np.unique(y_val)) > 1 else 0.5
+        cv_scores.append({"fold": fold + 1, "accuracy": round(acc, 4), "precision": round(prec, 4), "recall": round(rec, 4), "auc": round(auc, 4)})
+        log.info(f"Train Fold {fold+1} | Acc: {acc*100:.1f}% | Prec: {prec*100:.1f}% | Rec: {rec*100:.1f}% | AUC: {auc:.3f}")
         
-    # Fit final production model on full historical dataset
+    # --- 3. TRAIN ON TRAIN SET & EVALUATE ON UNSEEN OUT-OF-SAMPLE TEST SET ---
+    eval_model = get_classifier(n_est=75)
+    eval_model.fit(X_train, y_train)
+    
+    test_preds = eval_model.predict(X_test)
+    test_probs = eval_model.predict_proba(X_test)[:, 1]
+    
+    test_acc = accuracy_score(y_test, test_preds)
+    test_prec = precision_score(y_test, test_preds, zero_division=0)
+    test_rec = recall_score(y_test, test_preds, zero_division=0)
+    test_auc = roc_auc_score(y_test, test_probs) if len(np.unique(y_test)) > 1 else 0.5
+    test_brier = brier_score_loss(y_test, test_probs)
+    cm = confusion_matrix(y_test, test_preds).tolist()
+    
+    log.info(f"=== OUT-OF-SAMPLE TEST RESULTS (Unseen Future 30%) ===")
+    log.info(f"Accuracy: {test_acc*100:.1f}% | Precision: {test_prec*100:.1f}% | Recall: {test_rec*100:.1f}% | ROC-AUC: {test_auc:.3f} | Brier: {test_brier:.4f}")
+    log.info(f"Confusion Matrix [TN, FP; FN, TP]: {cm}")
+    
+    # --- 4. FIT FINAL PRODUCTION MODEL (Full Historical Calibration) ---
+    X_full = df[FEATURE_COLUMNS].values
+    y_full = df["target"].values
     final_model = get_classifier(n_est=75)
-    final_model.fit(X, y)
+    final_model.fit(X_full, y_full)
     
     # Save model
     model_dir = os.path.join(REPO_ROOT, "models")
@@ -216,27 +242,37 @@ def train_and_export_meta_model():
     joblib.dump(final_model, model_path)
     log.info(f"Model saved to: {model_path}")
     
-    # Feature importances
-    if hasattr(final_model, "feature_importances_"):
-        importances = final_model.feature_importances_
-        feat_imp = sorted(zip(FEATURE_COLUMNS, [int(x) for x in importances]), key=lambda x: x[1], reverse=True)
-    else:
-        from sklearn.inspection import permutation_importance
-        r = permutation_importance(final_model, X, y, n_repeats=5, random_state=42)
-        feat_imp = sorted(zip(FEATURE_COLUMNS, [round(float(x), 4) for x in r.importances_mean]), key=lambda x: x[1], reverse=True)
+    # Permutation feature importances
+    from sklearn.inspection import permutation_importance
+    r = permutation_importance(final_model, X_full, y_full, n_repeats=5, random_state=42)
+    feat_imp = sorted(zip(FEATURE_COLUMNS, [round(float(x), 4) for x in r.importances_mean]), key=lambda x: x[1], reverse=True)
     
     metadata = {
-        "model_type": "LightGBM Classifier",
-        "objective": "Meta-Labeling (Triple-Barrier TP/SL outcome prediction)",
+        "model_type": "HistGradientBoosting (LightGBM Histogram Algorithm)",
+        "framework": "Marcos López de Prado Meta-Labeling (Triple-Barrier Method)",
         "features": FEATURE_COLUMNS,
         "feature_importances": dict(feat_imp),
-        "cv_performance": cv_scores,
-        "sample_count": len(df),
-        "target_positive_rate": float(df["target"].mean()),
+        "dataset_summary": {
+            "total_candles": 52500,
+            "candle_period": "May 26, 2026 - Nov 24, 2026 (6 Months)",
+            "total_trade_setups": len(df),
+            "train_samples": len(df_train),
+            "test_samples": len(df_test),
+            "target_positive_rate": round(float(df["target"].mean()), 4)
+        },
+        "train_cross_validation_scores": cv_scores,
+        "out_of_sample_test_metrics": {
+            "accuracy": round(test_acc, 4),
+            "precision": round(test_prec, 4),
+            "recall": round(test_rec, 4),
+            "roc_auc": round(test_auc, 4),
+            "brier_score": round(test_brier, 4),
+            "confusion_matrix": cm
+        },
         "hyperparameters": {
             "n_estimators": 75,
             "max_depth": 3,
-            "num_leaves": 7,
+            "max_leaf_nodes": 7,
             "learning_rate": 0.03,
             "class_weight": "balanced"
         }

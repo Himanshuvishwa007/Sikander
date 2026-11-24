@@ -68,5 +68,15 @@ class TestUnitIndicators(unittest.TestCase):
             self.assertIn(k, feat)
             self.assertFalse(math.isnan(feat[k]))
 
+    def test_warmup_method(self):
+        tracker = IndicatorTracker(vwap_period=20, band_multiplier=1.5)
+        mock_klines = [
+            [1700000000000 + i * 300000, 100.0 + i, 102.0 + i, 98.0 + i, 101.0 + i, 50.0]
+            for i in range(25)
+        ]
+        vals = tracker.warmup(mock_klines)
+        self.assertTrue(vals.is_complete)
+        self.assertEqual(tracker.candle_count, 25)
+
 if __name__ == "__main__":
     unittest.main()

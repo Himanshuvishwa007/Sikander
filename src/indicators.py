@@ -230,3 +230,39 @@ class IndicatorTracker:
             ema_macro=self.ema_macro,
             ema_slope=ema_slope
         )
+
+    def warmup(self, klines: List[Any]) -> IndicatorValues:
+        """
+        Feeds historical klines to warm up indicators.
+        Klines format follows Binance Futures format:
+        [open_time, open, high, low, close, volume, ...] or dict format.
+        """
+        last_val = IndicatorValues(
+            vwap=None, vwap_std=None, upper_band=None, lower_band=None,
+            rsi=None, adx=None, atr=None, ema=None, ema_fast=None,
+            ema_macro=None, ema_slope=None
+        )
+        for k in klines:
+            if isinstance(k, (list, tuple)):
+                open_p = float(k[1])
+                high = float(k[2])
+                low = float(k[3])
+                close = float(k[4])
+                volume = float(k[5])
+            elif isinstance(k, dict):
+                open_p = float(k.get("open", k.get("o", 0.0)))
+                high = float(k.get("high", k.get("h", 0.0)))
+                low = float(k.get("low", k.get("l", 0.0)))
+                close = float(k.get("close", k.get("c", 0.0)))
+                volume = float(k.get("volume", k.get("v", 0.0)))
+            else:
+                continue
+
+            last_val = self.update(
+                close=close,
+                volume=volume,
+                high=high,
+                low=low,
+                open_price=open_p
+            )
+        return last_val

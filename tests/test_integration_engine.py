@@ -45,6 +45,8 @@ class TestIntegrationEngine(unittest.TestCase):
 
         self.assertEqual(engine.indicators.candle_count, 30)
         self.assertFalse(engine.in_trade)
+        self.assertTrue(hasattr(engine, "start"))
+        self.assertTrue(hasattr(engine, "run"))
 
 if __name__ == "__main__":
     unittest.main()

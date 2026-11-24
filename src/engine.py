@@ -388,6 +388,10 @@ class SikanderEngine:
         except Exception as e:
             log.error(f"[{self.symbol}] WS parse error: {e}")
 
+    def start(self) -> None:
+        """Starts the autonomous trading loop (alias for run)."""
+        self.run()
+
     def run(self) -> None:
         """Main execution loop."""
         log.info(f"[{self.symbol}] Initializing leverage to {self.config.leverage}x...")

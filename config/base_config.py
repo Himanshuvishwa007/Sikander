@@ -27,6 +27,7 @@ class BaseConfig:
     symbols: List[str] = field(default_factory=lambda: ["ETHUSDT"])
     interval: str = "5m"
     leverage: int = 3
+    strategy_mode: str = "adaptive"
 
     # Statistical VWAP & Bands
     vwap_period: int = 288

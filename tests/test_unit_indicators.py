@@ -1,6 +1,7 @@
 import unittest
 import math
-from src.indicators import IndicatorTracker, IndicatorValues
+from src.indicators import IndicatorTracker, IndicatorValues, ALPHA_FEATURE_COLUMNS
+
 
 class TestUnitIndicators(unittest.TestCase):
     def setUp(self):
@@ -16,16 +17,16 @@ class TestUnitIndicators(unittest.TestCase):
         )
 
     def test_indicator_warmup_and_completeness(self):
-        # Ingest 30 synthetic candles
-        for i in range(30):
+        for i in range(35):
             vals = self.tracker.update(
-                close=100.0 + i,
-                volume=10.0,
-                high=102.0 + i,
-                low=99.0 + i,
-                open_price=100.0 + i
+                close=100.0 + i * 0.5,
+                volume=10.0 + i,
+                high=102.0 + i * 0.5,
+                low=99.0 + i * 0.5,
+                open_price=100.0 + i * 0.5
             )
         self.assertTrue(vals.is_complete)
+        self.assertTrue(vals.is_alpha_ready)
         self.assertIsNotNone(vals.vwap)
         self.assertIsNotNone(vals.upper_band)
         self.assertIsNotNone(vals.lower_band)
@@ -49,26 +50,26 @@ class TestUnitIndicators(unittest.TestCase):
         self.assertLess(vals.lower_band, vals.vwap)
         self.assertAlmostEqual(vals.upper_band - vals.vwap, vals.vwap - vals.lower_band, places=3)
 
-    def test_to_feature_dict_schema(self):
-        for i in range(30):
+    def test_alpha_feature_vector_schema_and_causality(self):
+        for i in range(40):
             vals = self.tracker.update(
-                close=150.0 + i,
-                volume=50.0,
-                high=152.0 + i,
-                low=149.0 + i
+                close=150.0 + i * 0.4,
+                volume=50.0 + (i % 7) * 10.0,
+                high=152.0 + i * 0.4,
+                low=148.5 + i * 0.4,
+                open_price=149.8 + i * 0.4
             )
-        feat = vals.to_feature_dict(close=179.0, volume=50.0)
-        self.assertIsInstance(feat, dict)
-        required_keys = [
-            "rsi", "adx", "atr_pct", "vwap_delta_atr", "upper_dist_atr",
-            "lower_dist_atr", "band_width_pct", "ema_fast_dist_atr",
-            "ema_slow_dist_atr", "ema_macro_dist_atr", "ema_slope_norm"
-        ]
-        for k in required_keys:
-            self.assertIn(k, feat)
-            self.assertFalse(math.isnan(feat[k]))
+        feats = vals.to_alpha_feature_dict()
+        self.assertEqual(len(feats), len(ALPHA_FEATURE_COLUMNS))
+        for col in ALPHA_FEATURE_COLUMNS:
+            self.assertIn(col, feats)
+            self.assertFalse(math.isnan(feats[col]))
+            self.assertTrue(math.isfinite(feats[col]))
+        self.assertGreater(feats["consec_bars"], 0.0)
+        self.assertGreaterEqual(feats["pos_2h"], 0.0)
+        self.assertLessEqual(feats["pos_2h"], 1.0)
 
-    def test_warmup_method(self):
+    def test_warmup_method_list_and_dict(self):
         tracker = IndicatorTracker(vwap_period=20, band_multiplier=1.5)
         mock_klines = [
             [1700000000000 + i * 300000, 100.0 + i, 102.0 + i, 98.0 + i, 101.0 + i, 50.0]
@@ -76,7 +77,9 @@ class TestUnitIndicators(unittest.TestCase):
         ]
         vals = tracker.warmup(mock_klines)
         self.assertTrue(vals.is_complete)
+        self.assertTrue(vals.is_alpha_ready)
         self.assertEqual(tracker.candle_count, 25)
+
 
 if __name__ == "__main__":
     unittest.main()

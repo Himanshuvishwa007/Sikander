@@ -16,8 +16,8 @@ from binance.client import Client
 
 from src.indicators import IndicatorTracker, IndicatorValues
 from src.exchange import BinanceExchange
-from src.strategy import AdaptiveMultiRegimeStrategy, TradeTargets, MarketRegime
-from src.ml_filter import MLMetaFilter
+from src.strategy import MLAlphaStrategy, AdaptiveMultiRegimeStrategy, TradeTargets, MarketRegime
+from src.ml_signal import MLDirectionalModel
 
 log = logging.getLogger("Sikander.Engine")
 
@@ -25,7 +25,8 @@ log = logging.getLogger("Sikander.Engine")
 class SikanderEngine:
     """
     Autonomous trading engine instance for a single symbol.
-    Runs market data feed, real-time indicator tracking, ML confidence scoring, and risk-managed execution.
+    Runs market data feed, real-time indicator tracking, ML-native directional prediction,
+    and risk-managed conditional execution.
     """
 
     def __init__(
@@ -33,7 +34,8 @@ class SikanderEngine:
         symbol: str,
         config: Any,
         exchange: BinanceExchange,
-        ml_filter: Optional[MLMetaFilter] = None
+        ml_model: Optional[MLDirectionalModel] = None,
+        ml_filter: Optional[Any] = None
     ):
         self.symbol = symbol.upper()
         self.config = config
@@ -50,12 +52,15 @@ class SikanderEngine:
             ema_macro_period=getattr(config, "ema_macro_period", 288),
             ema_slope_lookback=getattr(config, "ema_slope_lookback", 12)
         )
-        self.ml_filter = ml_filter or (MLMetaFilter(
-            model_path=getattr(config, "ml_model_path", "models/meta_model.joblib"),
-            default_threshold=getattr(config, "ml_confidence_threshold", 0.60)
-        ) if getattr(config, "use_ml_filter", False) else None)
 
-        self.strategy = AdaptiveMultiRegimeStrategy(config=config, ml_filter=self.ml_filter)
+        self.ml_model = ml_model or MLDirectionalModel(
+            model_path=getattr(config, "ml_model_path", "models/ml_alpha_model.joblib"),
+            default_threshold=getattr(config, "ml_confidence_threshold", 0.56),
+            edge_margin=getattr(config, "ml_edge_margin", 0.03),
+            min_atr_pct=getattr(config, "min_atr_pct", 0.0008)
+        )
+        self.ml_filter = ml_filter  # Legacy compat attribute
+        self.strategy = MLAlphaStrategy(config=config, ml_model=self.ml_model)
 
         # State tracking
         self.in_trade: bool = False
@@ -344,22 +349,26 @@ class SikanderEngine:
         lower_b_str = f"{vals.lower_band:.2f}" if vals.lower_band else "NA"
         upper_b_str = f"{vals.upper_band:.2f}" if vals.upper_band else "NA"
 
-        regime = self.strategy.detect_regime(vals) if hasattr(self.strategy, "detect_regime") else "STANDARD"
+        regime = self.strategy.detect_regime(vals) if hasattr(self.strategy, "detect_regime") else "NEUTRAL"
         regime_str = regime.value if hasattr(regime, "value") else str(regime)
-
-        log.info(
-            f"[{self.symbol}] CLOSE={close:.2f} | REGIME={regime_str} | VWAP={vwap_str} | "
-            f"Bands=[{lower_b_str} - {upper_b_str}] | RSI={rsi_str} | ADX={adx_str} | "
-            f"IN_TRADE={self.in_trade}"
-        )
 
         signal = self.strategy.evaluate_signal(
             close=close, indicators=vals, open_price=open_p, high=high, low=low, volume=volume
         )
+
+        pred = getattr(self.strategy, "last_prediction", None)
+        ml_str = f"P_L={pred.p_long*100:.1f}% P_S={pred.p_short*100:.1f}%" if pred else "P_L=NA P_S=NA"
+        atr_pct_str = f"{(vals.atr/close)*100:.2f}%" if (vals.atr and close > 0) else "NA"
+
+        log.info(
+            f"[{self.symbol}] CLOSE={close:.2f} | STATE={regime_str} | {ml_str} | "
+            f"ATR%={atr_pct_str} | RSI={rsi_str} | ADX={adx_str} | IN_TRADE={self.in_trade}"
+        )
+
         if signal:
             active_regime = getattr(self.strategy, "last_active_regime", regime)
             act_reg_str = active_regime.value if hasattr(active_regime, "value") else str(active_regime)
-            log.info(f"[{self.symbol}] *** TRIGGER {signal} SIGNAL (Regime: {act_reg_str}) ***")
+            log.info(f"[{self.symbol}] *** TRIGGER {signal} SIGNAL (State: {act_reg_str}) ***")
             self.place_trade(side=signal, price=close, vwap_target=vals.vwap)
 
         with self._trade_lock:
@@ -406,8 +415,9 @@ class SikanderEngine:
         monitor_thread.start()
 
         rr_str = f"{self.config.tp_pct_min / self.config.sl_pct:.1f}:1 R:R" if self.config.sl_pct else "NA"
+        strat_mode = getattr(self.config, "strategy_mode", "ml_alpha").upper()
         log.info(
-            f"[{self.symbol}] BOT STARTED | Strategy Mode={self.config.strategy_mode.upper()} (Adaptive Multi-Regime) | "
+            f"[{self.symbol}] BOT STARTED | Strategy={strat_mode} (ML-Native Direct Alpha) | "
             f"SL={self.config.sl_pct*100:.1f}% | TP={self.config.tp_pct_min*100:.1f}% ({rr_str}) | "
             f"BreakEven Lock=+{self.config.breakeven_trigger_pct*100:.1f}% profit"
         )

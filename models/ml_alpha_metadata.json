@@ -1,0 +1,117 @@
+{
+  "architecture": "Sikander 2.0 ML-Native Direct Alpha Ensemble",
+  "estimators": "65% HistGradientBoosting + 35% L2 Logistic Regression (Asymmetric Long/Short)",
+  "feature_count": 28,
+  "features": [
+    "atr_pct",
+    "rsi",
+    "rsi_slope_3",
+    "adx",
+    "di_diff",
+    "atr_ratio",
+    "atr_rank_24h",
+    "range_atr",
+    "body_ratio",
+    "upper_wick",
+    "lower_wick",
+    "volume_ratio",
+    "consec_bars",
+    "ret_1_atr",
+    "ret_3_atr",
+    "ret_12_atr",
+    "ret_48_atr",
+    "ret_96_atr",
+    "ret_288_atr",
+    "vwap_zscore",
+    "band_width_pct",
+    "pos_2h",
+    "pos_8h",
+    "pos_24h",
+    "ema_fast_dist_atr",
+    "ema_slow_dist_atr",
+    "ema_fast_slope_atr",
+    "ema_slow_slope_atr"
+  ],
+  "oos_feature_importances": {
+    "pos_8h": 0.00602,
+    "ema_slow_slope_atr": 0.00582,
+    "ema_fast_dist_atr": 0.00369,
+    "ret_96_atr": 0.00343,
+    "atr_pct": 0.00265,
+    "ema_slow_dist_atr": 0.0015,
+    "ret_48_atr": 0.00105,
+    "atr_ratio": 0.00097,
+    "pos_2h": 0.00084,
+    "rsi": 0.0,
+    "rsi_slope_3": 0.0,
+    "adx": 0.0,
+    "range_atr": 0.0,
+    "body_ratio": 0.0,
+    "upper_wick": 0.0,
+    "lower_wick": 0.0,
+    "volume_ratio": 0.0,
+    "consec_bars": 0.0,
+    "ret_1_atr": 0.0,
+    "ret_3_atr": 0.0,
+    "ret_12_atr": 0.0,
+    "vwap_zscore": -0.00023,
+    "ema_fast_slope_atr": -0.00023,
+    "di_diff": -0.00034,
+    "atr_rank_24h": -0.00056,
+    "band_width_pct": -0.00238,
+    "pos_24h": -0.00315,
+    "ret_288_atr": -0.01038
+  },
+  "dataset_summary": {
+    "total_candles": 52500,
+    "warm_samples": 52200,
+    "train_samples": 36490,
+    "purge_gap_bars": 50,
+    "test_samples": 15660
+  },
+  "walk_forward_cv_th_056": [
+    {
+      "fold": 1,
+      "trades": 94,
+      "wins": 48,
+      "losses": 46,
+      "win_rate": 51.06,
+      "net_return_pct": 5.71
+    },
+    {
+      "fold": 2,
+      "trades": 71,
+      "wins": 41,
+      "losses": 30,
+      "win_rate": 57.75,
+      "net_return_pct": 9.93
+    },
+    {
+      "fold": 3,
+      "trades": 85,
+      "wins": 41,
+      "losses": 44,
+      "win_rate": 48.24,
+      "net_return_pct": 7.22
+    }
+  ],
+  "out_of_sample_metrics": {
+    "auc_long": 0.5201,
+    "auc_short": 0.5472,
+    "oos_backtest_th_056": {
+      "trades": 214,
+      "wins": 107,
+      "losses": 107,
+      "win_rate": 50.0,
+      "net_return_pct": 4.33
+    },
+    "oos_backtest_th_057": {
+      "trades": 169,
+      "wins": 86,
+      "losses": 83,
+      "win_rate": 50.89,
+      "net_return_pct": 1.09
+    },
+    "fee_assumed_roundtrip_pct": 0.08
+  }
+}

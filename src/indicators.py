@@ -1,11 +1,44 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Any
 from collections import deque
 import math
 
+
+ALPHA_FEATURE_COLUMNS: List[str] = [
+    "atr_pct",
+    "rsi",
+    "rsi_slope_3",
+    "adx",
+    "di_diff",
+    "atr_ratio",
+    "atr_rank_24h",
+    "range_atr",
+    "body_ratio",
+    "upper_wick",
+    "lower_wick",
+    "volume_ratio",
+    "consec_bars",
+    "ret_1_atr",
+    "ret_3_atr",
+    "ret_12_atr",
+    "ret_48_atr",
+    "ret_96_atr",
+    "ret_288_atr",
+    "vwap_zscore",
+    "band_width_pct",
+    "pos_2h",
+    "pos_8h",
+    "pos_24h",
+    "ema_fast_dist_atr",
+    "ema_slow_dist_atr",
+    "ema_fast_slope_atr",
+    "ema_slow_slope_atr",
+]
+
+
 @dataclass
 class IndicatorValues:
-    """Calculated technical indicator values at candle close."""
+    """Calculated technical and microstructure indicator values at candle close."""
     vwap: Optional[float]
     vwap_std: Optional[float]
     upper_band: Optional[float]
@@ -13,10 +46,11 @@ class IndicatorValues:
     rsi: Optional[float]
     adx: Optional[float]
     atr: Optional[float]
-    ema: Optional[float]            # EMA 200 (Baseline)
-    ema_fast: Optional[float] = None # EMA 20 (Pullback zone)
-    ema_macro: Optional[float] = None # EMA 288 (24h higher-timeframe baseline)
-    ema_slope: Optional[float] = None # EMA slope over 12 candles
+    ema: Optional[float]             # EMA 200 (Slow Baseline)
+    ema_fast: Optional[float] = None # EMA 20 (Fast Momentum)
+    ema_macro: Optional[float] = None # EMA 288 (24h Baseline)
+    ema_slope: Optional[float] = None # EMA 200 slope over 12 candles
+    alpha_features: Dict[str, float] = field(default_factory=dict)
 
     @property
     def is_complete(self) -> bool:
@@ -29,10 +63,18 @@ class IndicatorValues:
             self.adx is not None
         )
 
+    @property
+    def is_alpha_ready(self) -> bool:
+        """Returns True if the full 28-feature ML Alpha vector is populated."""
+        return self.is_complete and len(self.alpha_features) == len(ALPHA_FEATURE_COLUMNS)
+
+    def to_alpha_feature_dict(self) -> Dict[str, float]:
+        """Returns the 28-feature stationary multi-timeframe vector for MLAlphaStrategy."""
+        return dict(self.alpha_features)
+
     def to_feature_dict(self, close: float, volume: float) -> Dict[str, float]:
         """
-        Extracts stationary, normalized features for Machine Learning inference.
-        All features are relative/ratio-based to remain invariant across price levels.
+        Legacy 11-feature normalized extractor retained for comparative baseline compatibility.
         """
         if not self.is_complete or not self.atr or self.atr <= 0:
             return {}
@@ -63,7 +105,10 @@ class IndicatorValues:
 
 
 class IndicatorTracker:
-    """Stateful, rolling technical indicator engine."""
+    """
+    Stateful, O(1) incremental technical & microstructure feature engine.
+    Computes rolling multi-timeframe features strictly causally on every candle close.
+    """
     def __init__(
         self,
         vwap_period: int = 288,
@@ -84,22 +129,38 @@ class IndicatorTracker:
         self.ema_macro_period = ema_macro_period
         self.ema_slope_lookback = ema_slope_lookback
 
-        # Rolling buffers
+        # Rolling O(1) buffers
         self.vwap_queue: deque = deque(maxlen=vwap_period)
         self.close_queue: deque = deque(maxlen=vwap_period)
+        self.high_queue: deque = deque(maxlen=vwap_period)
+        self.low_queue: deque = deque(maxlen=vwap_period)
         self.rsi_queue: deque = deque(maxlen=rsi_period)
+        self.rsi_hist: deque = deque(maxlen=4)
         self.tr_queue: deque = deque(maxlen=adx_period)
+        self.tr_slow_queue: deque = deque(maxlen=96)
+        self.atr_hist: deque = deque(maxlen=vwap_period)
         self.plus_dm_queue: deque = deque(maxlen=adx_period)
         self.minus_dm_queue: deque = deque(maxlen=adx_period)
+        self.vol_queue: deque = deque(maxlen=20)
+        self.ema_fast_history: deque = deque(maxlen=7)
         self.ema_history: deque = deque(maxlen=ema_slope_lookback + 1)
 
+        # Running sums for O(1) variance/mean updates
         self.vwap_pv_sum: float = 0.0
         self.vwap_vol_sum: float = 0.0
+        self.close_sum: float = 0.0
+        self.close_sq_sum: float = 0.0
+        self.vol_sma_sum: float = 0.0
+        self.tr14_sum: float = 0.0
+        self.tr96_sum: float = 0.0
+        self.pdm_sum: float = 0.0
+        self.mdm_sum: float = 0.0
 
         # State tracking
         self.prev_close: Optional[float] = None
         self.prev_high: Optional[float] = None
         self.prev_low: Optional[float] = None
+        self.consec_bars: int = 0
 
         self.alpha_ema = 2.0 / (ema_period + 1.0)
         self.alpha_ema_fast = 2.0 / (ema_fast_period + 1.0)
@@ -108,7 +169,7 @@ class IndicatorTracker:
         self.ema: Optional[float] = None
         self.ema_fast: Optional[float] = None
         self.ema_macro: Optional[float] = None
-        self.candle_count = 0
+        self.candle_count: int = 0
 
     def update(
         self,
@@ -119,27 +180,51 @@ class IndicatorTracker:
         open_price: Optional[float] = None
     ) -> IndicatorValues:
         self.candle_count += 1
+        open_p = open_price if open_price is not None else close
         high = high if high is not None else close
         low = low if low is not None else close
 
-        self.close_queue.append(close)
+        # Update consecutive directional candle streak
+        if close > open_p:
+            self.consec_bars = self.consec_bars + 1 if self.consec_bars > 0 else 1
+        elif close < open_p:
+            self.consec_bars = self.consec_bars - 1 if self.consec_bars < 0 else -1
+        else:
+            self.consec_bars = 0
 
-        # 1. Rolling VWAP
+        # 1. O(1) Close & Range Buffers
+        if len(self.close_queue) == self.close_queue.maxlen:
+            old_c = self.close_queue[0]
+            self.close_sum -= old_c
+            self.close_sq_sum -= old_c * old_c
+        self.close_queue.append(close)
+        self.high_queue.append(high)
+        self.low_queue.append(low)
+        self.close_sum += close
+        self.close_sq_sum += close * close
+
+        # 2. O(1) Volume SMA
+        if len(self.vol_queue) == self.vol_queue.maxlen:
+            self.vol_sma_sum -= self.vol_queue[0]
+        self.vol_queue.append(volume)
+        self.vol_sma_sum += volume
+
+        # 3. O(1) Rolling VWAP
         pv = close * volume
         if len(self.vwap_queue) == self.vwap_queue.maxlen:
             old_pv, old_vol = self.vwap_queue[0]
             self.vwap_pv_sum -= old_pv
             self.vwap_vol_sum -= old_vol
-
         self.vwap_queue.append((pv, volume))
         self.vwap_pv_sum += pv
         self.vwap_vol_sum += volume
         vwap = (self.vwap_pv_sum / self.vwap_vol_sum) if self.vwap_vol_sum > 0 else close
 
-        # 2. VWAP Volatility Bands
-        if len(self.close_queue) >= 20:
-            mean = sum(self.close_queue) / len(self.close_queue)
-            variance = sum((x - mean) ** 2 for x in self.close_queue) / len(self.close_queue)
+        # 4. O(1) VWAP Volatility Bands
+        nc = len(self.close_queue)
+        if nc >= 20:
+            mean = self.close_sum / nc
+            variance = max(0.0, (self.close_sq_sum / nc) - (mean * mean))
             vwap_std = math.sqrt(variance)
             upper_band = vwap + (self.band_multiplier * vwap_std)
             lower_band = vwap - (self.band_multiplier * vwap_std)
@@ -148,11 +233,10 @@ class IndicatorTracker:
             upper_band = None
             lower_band = None
 
-        # 3. RSI
+        # 5. RSI & RSI Slope
         rsi: Optional[float] = None
         if self.prev_close is not None:
-            change = close - self.prev_close
-            self.rsi_queue.append(change)
+            self.rsi_queue.append(close - self.prev_close)
             if len(self.rsi_queue) == self.rsi_period:
                 gains = sum(x for x in self.rsi_queue if x > 0)
                 losses = abs(sum(x for x in self.rsi_queue if x < 0))
@@ -162,36 +246,57 @@ class IndicatorTracker:
                     rsi = 0.0
                 else:
                     rsi = 100.0 - (100.0 / (1.0 + (gains / losses)))
+        if rsi is not None:
+            self.rsi_hist.append(rsi)
 
-        # 4. ADX & ATR
+        # 6. O(1) ADX, +DI/-DI Diff, Fast & Slow ATR
         adx: Optional[float] = None
         atr: Optional[float] = None
+        atr_slow: Optional[float] = None
+        di_diff: float = 0.0
         if self.prev_close is not None and self.prev_high is not None and self.prev_low is not None:
             tr = max(
                 high - low,
                 abs(high - self.prev_close),
                 abs(low - self.prev_close)
             )
+            if len(self.tr_queue) == self.tr_queue.maxlen:
+                self.tr14_sum -= self.tr_queue[0]
             self.tr_queue.append(tr)
-            atr = sum(self.tr_queue) / len(self.tr_queue)
+            self.tr14_sum += tr
+
+            if len(self.tr_slow_queue) == self.tr_slow_queue.maxlen:
+                self.tr96_sum -= self.tr_slow_queue[0]
+            self.tr_slow_queue.append(tr)
+            self.tr96_sum += tr
+
+            atr = self.tr14_sum / len(self.tr_queue)
+            atr_slow = self.tr96_sum / len(self.tr_slow_queue)
+            if close > 0:
+                self.atr_hist.append(atr / close)
 
             up_move = high - self.prev_high
             down_move = self.prev_low - low
             plus_dm = up_move if (up_move > down_move and up_move > 0) else 0.0
             minus_dm = down_move if (down_move > up_move and down_move > 0) else 0.0
 
+            if len(self.plus_dm_queue) == self.plus_dm_queue.maxlen:
+                self.pdm_sum -= self.plus_dm_queue[0]
+                self.mdm_sum -= self.minus_dm_queue[0]
             self.plus_dm_queue.append(plus_dm)
             self.minus_dm_queue.append(minus_dm)
+            self.pdm_sum += plus_dm
+            self.mdm_sum += minus_dm
 
             if len(self.tr_queue) == self.adx_period:
-                tr_sum = sum(self.tr_queue) + 1e-9
-                plus_di = 100.0 * (sum(self.plus_dm_queue) / tr_sum)
-                minus_di = 100.0 * (sum(self.minus_dm_queue) / tr_sum)
+                tr_sum = self.tr14_sum + 1e-9
+                plus_di = 100.0 * (self.pdm_sum / tr_sum)
+                minus_di = 100.0 * (self.mdm_sum / tr_sum)
+                di_diff = plus_di - minus_di
                 di_sum = plus_di + minus_di + 1e-9
-                dx = 100.0 * abs(plus_di - minus_di) / di_sum
-                adx = dx
+                adx = 100.0 * abs(plus_di - minus_di) / di_sum
 
-        # 5. Incremental EMAs
+        # 7. Incremental EMAs & Slopes
         if self.ema is None:
             self.ema = close
         else:
@@ -207,15 +312,69 @@ class IndicatorTracker:
         else:
             self.ema_macro += self.alpha_ema_macro * (close - self.ema_macro)
 
+        self.ema_fast_history.append(self.ema_fast)
         self.ema_history.append(self.ema)
-        if len(self.ema_history) > self.ema_slope_lookback:
-            ema_slope = self.ema - self.ema_history[0]
-        else:
-            ema_slope = 0.0
+        ema_slope = (self.ema - self.ema_history[0]) if len(self.ema_history) > self.ema_slope_lookback else 0.0
+        ema_fast_slope = (self.ema_fast - self.ema_fast_history[0]) if len(self.ema_fast_history) >= 7 else 0.0
 
         self.prev_close = close
         self.prev_high = high
         self.prev_low = low
+
+        # 8. Build 28-feature ML Alpha Vector when warm
+        alpha_feats: Dict[str, float] = {}
+        if rsi is not None and adx is not None and atr is not None and atr > 0 and vwap_std is not None and vwap_std > 0 and close > 0:
+            bar_range = max(high - low, 1e-9)
+            vol_sma = self.vol_sma_sum / max(len(self.vol_queue), 1)
+            c_list = list(self.close_queue)
+            h_list = list(self.high_queue)
+            l_list = list(self.low_queue)
+
+            hi24 = max(h_list[-24:])
+            lo24 = min(l_list[-24:])
+            hi96 = max(h_list[-96:])
+            lo96 = min(l_list[-96:])
+            hi288 = max(h_list)
+            lo288 = min(l_list)
+
+            ap = atr / close
+            atr_rank = (sum(1 for x in self.atr_hist if x <= ap) / len(self.atr_hist)) if self.atr_hist else 0.5
+
+            def _ret_atr(lookback: int) -> float:
+                if len(c_list) > lookback:
+                    return (close - c_list[-(lookback + 1)]) / atr
+                return (close - c_list[0]) / atr if c_list else 0.0
+
+            alpha_feats = {
+                "atr_pct": ap,
+                "rsi": rsi,
+                "rsi_slope_3": (rsi - self.rsi_hist[0]) if len(self.rsi_hist) >= 4 else 0.0,
+                "adx": adx,
+                "di_diff": di_diff,
+                "atr_ratio": atr / max(atr_slow or atr, 1e-9),
+                "atr_rank_24h": atr_rank,
+                "range_atr": bar_range / atr,
+                "body_ratio": (close - open_p) / bar_range,
+                "upper_wick": (high - max(open_p, close)) / bar_range,
+                "lower_wick": (min(open_p, close) - low) / bar_range,
+                "volume_ratio": volume / max(vol_sma, 1e-9),
+                "consec_bars": float(self.consec_bars),
+                "ret_1_atr": _ret_atr(1),
+                "ret_3_atr": _ret_atr(3),
+                "ret_12_atr": _ret_atr(12),
+                "ret_48_atr": _ret_atr(48),
+                "ret_96_atr": _ret_atr(96),
+                "ret_288_atr": (close - c_list[0]) / atr if c_list else 0.0,
+                "vwap_zscore": (close - vwap) / vwap_std,
+                "band_width_pct": (3.0 * vwap_std) / vwap if vwap > 0 else 0.0,
+                "pos_2h": (close - lo24) / max(hi24 - lo24, 1e-9),
+                "pos_8h": (close - lo96) / max(hi96 - lo96, 1e-9),
+                "pos_24h": (close - lo288) / max(hi288 - lo288, 1e-9),
+                "ema_fast_dist_atr": (close - self.ema_fast) / atr,
+                "ema_slow_dist_atr": (close - self.ema) / atr,
+                "ema_fast_slope_atr": ema_fast_slope / atr,
+                "ema_slow_slope_atr": ema_slope / atr,
+            }
 
         return IndicatorValues(
             vwap=vwap,
@@ -228,14 +387,14 @@ class IndicatorTracker:
             ema=self.ema,
             ema_fast=self.ema_fast,
             ema_macro=self.ema_macro,
-            ema_slope=ema_slope
+            ema_slope=ema_slope,
+            alpha_features=alpha_feats
         )
 
     def warmup(self, klines: List[Any]) -> IndicatorValues:
         """
-        Feeds historical klines to warm up indicators.
-        Klines format follows Binance Futures format:
-        [open_time, open, high, low, close, volume, ...] or dict format.
+        Feeds historical klines to warm up indicator buffers.
+        Supports Binance list format [open_time, open, high, low, close, volume, ...] or dict format.
         """
         last_val = IndicatorValues(
             vwap=None, vwap_std=None, upper_band=None, lower_band=None,

@@ -1,90 +1,61 @@
-# SIKANDER 2.0 — ML-Native Direct Alpha Trading System
+# SIKANDER — Institutional Quant + ML Algorithmic Trading System
 
-An institutional-grade algorithmic futures trading system for **Binance USDT-M Perpetual Futures** powered by an **ML-Native Direct Directional Alpha Ensemble** (Regularized Histogram Gradient Boosting + L2 Logistic Regression) over **28 O(1) Multi-Timeframe Microstructure, Volatility & Momentum Features**.
-
----
-
-## 1. Architectural Paradigm Shift (Sikander 1.0 -> Sikander 2.0)
-
-In Sikander 1.0, legacy hardcoded rules (`MeanReversion`, `VwapBreakout`, `TrendPullback` with `TouchEMA`, narrow `RSI`, and `ADX` regime gates) acted as a double bottleneck before ML could even score a candle — missing fast breakouts and high-volatility opportunities.
-
-**Sikander 2.0 (`MLAlphaStrategy`)** completely replaces that legacy structure:
-- **Zero Legacy Rule Bottlenecks**: Every active candle (above a minimal `0.08%` ATR fee-coverage floor) is scored directly by dual asymmetric ML ensembles (`P(LONG)` and `P(SHORT)`).
-- **28 Multi-Timeframe Features**: Combines volatility expansion (`atr_ratio`, `atr_rank_24h`), volume surges (`volume_ratio`), candle microstructure (`body_ratio`, `upper_wick`, `lower_wick`), directional pressure (`di_diff`), multi-horizon returns (`ret_1_atr` .. `ret_288_atr`), and 2h/8h/24h Donchian channel positions.
-- **2-Stage Trailing Profit Protection**: Hard Stop Loss (`-1.0%`), Take Profit (`+1.5%`, 1.5:1 R:R), Stage 1 Break-Even (`+0.6% -> +0.08%` fee buffer), and Stage 2 Profit Lock (`+1.0% -> +0.4%`).
-
-```
-                      ┌───────────────────────────────────────────┐
-                      │     Every Candle Close (5m Binance)       │
-                      │  28 O(1) Microstructure & MTF Features    │
-                      └─────────────────────┬─────────────────────┘
-                                            │
-                                            ▼
-                      ┌───────────────────────────────────────────┐
-                      │   Direct ML Alpha Ensemble (HistGB + LR)  │
-                      │   Outputs P(LONG) and P(SHORT) Directly   │
-                      └─────────────────────┬─────────────────────┘
-                                            │
-              ┌─────────────────────────────┼─────────────────────────────┐
-              ▼                             ▼                             ▼
-   P(LONG) >= 0.56 &             P(SHORT) >= 0.56 &                   Otherwise
-   P(LONG) - P(SHORT) >= 0.03    P(SHORT) - P(LONG) >= 0.03               │
-              │                             │                             ▼
-        [EXECUTE BUY]                 [EXECUTE SELL]                   [HOLD]
-```
+An institutional-grade algorithmic futures trading system for **Binance USDT-M Perpetual Futures**, built on a **Quant + ML Meta-Labeling Architecture** with **Independent Risk Management (`TP = +1.4%`, `SL = -0.9%`, 1.56:1 R:R)**.
 
 ---
 
-## 2. Project Structure
+## 1. Institutional Architecture Mapping
 
-```
-Sikander/
-├── config/                     # Multi-Environment Configurations (Dev / Test / Prod)
-│   ├── base_config.py          # Shared quantitative & ML Alpha parameters
-│   ├── dev_config.py           # DEV: Paper simulation
-│   ├── test_config.py          # TEST: Binance Futures Testnet
-│   └── prod_config.py          # PROD: Live Binance Futures execution
-├── environments/               # Stage-specific .env files
-│   ├── .env.dev
-│   ├── .env.test
-│   └── .env.prod
-├── src/
-│   ├── indicators.py           # O(1) 28-feature Multi-Timeframe Microstructure Engine
-│   ├── ml_signal.py            # MLDirectionalModel (65% HistGB + 35% L2 LogReg Ensemble)
-│   ├── strategy.py             # MLAlphaStrategy + TradeTargets + Trailing Protection
-│   ├── exchange.py             # Binance REST / Signed Conditional Algo Orders
-│   ├── engine.py               # Autonomous execution engine & position monitor
-│   └── recorder.py             # Trade journal & analytics
-├── scripts/
-│   ├── download_historical_candles.py
-│   ├── train_ml_alpha.py       # 70/30 Chronological + Walk-Forward Training Pipeline
-│   └── export_notebook.py      # Research notebook generator
-├── models/
-│   ├── ml_alpha_model.joblib   # Production ML Alpha Ensemble
-│   ├── ml_alpha_oos_eval.joblib# Leak-free 70%-train-only model for OOS auditing
-│   └── ml_alpha_metadata.json  # Walk-forward CV & OOS metrics
-├── tests/                      # Unit, Integration & Backtest Audit Suites
-├── bot.py                      # Production CLI entrypoint
-└── backtest.py                 # Fee-aware Comparative Backtester
-```
+| Institutional System | Responsibility | Sikander Module |
+| :--- | :--- | :--- |
+| **Market Data Platform** | Real-time & historical market data, causal O(1) features | [feed.py](file:///g:/Sikander/src/market_data/feed.py) + [indicators.py](file:///g:/Sikander/src/indicators.py) |
+| **Quant Research Platform** | Strategy development, statistical diagnostics, walk-forward evaluation | [quant_research.py](file:///g:/Sikander/src/research/quant_research.py) + [backtest.py](file:///g:/Sikander/backtest.py) |
+| **Alpha Engine** | Quant multi-regime setups + ML Meta-Filter (`Scikit-learn` + `XGBoost`) | [alpha_engine.py](file:///g:/Sikander/src/alpha/alpha_engine.py) + [strategy.py](file:///g:/Sikander/src/strategy.py) + [ml_filter.py](file:///g:/Sikander/src/ml_filter.py) |
+| **Portfolio Management System (PMS)** | Equity tracking, drawdown scaling, position sizing | [portfolio.py](file:///g:/Sikander/src/pms/portfolio.py) |
+| **Risk Management System** | Independent pre-trade veto, circuit breakers, `TP +1.4% / SL -0.9%` brackets, trailing stops | [risk_engine.py](file:///g:/Sikander/src/risk/risk_engine.py) |
+| **Order Management System (OMS)** | Deterministic `clientOrderId`, order state machine, bracket linking | [order_manager.py](file:///g:/Sikander/src/oms/order_manager.py) |
+| **Execution Management System (EMS)** | Binance Futures market & conditional algo order routing | [execution_engine.py](file:///g:/Sikander/src/ems/execution_engine.py) + [exchange.py](file:///g:/Sikander/src/exchange.py) |
+| **Post-Trade System** | Reconciliation, P&L & fee attribution, CSV/JSON/DB reporting | [post_trade.py](file:///g:/Sikander/src/post_trade/post_trade.py) + [recorder.py](file:///g:/Sikander/src/recorder.py) |
+| **Data Storage** | Portable single-file SQLite store (`candles`, `signals`, `orders`, `trades`, `risk_events`, `equity_snapshots`, `reconciliations`) | [database.py](file:///g:/Sikander/src/storage/database.py) |
+
+*(Enterprise observability / CloudWatch monitoring is intentionally deferred for now.)*
 
 ---
 
-## 3. Quickstart & Automated Tests
+## 2. Quant + ML Meta-Labeling & Risk Parameters
 
-### Run Automated Verification (Unit, Integration, Backtest)
+- **Quantitative Setups (`AdaptiveMultiRegimeStrategy`)**:
+  - `RANGING (ADX < 20)` -> `MeanReversionStrategy`
+  - `BREAKOUT (20 <= ADX < 30)` -> `VwapBreakoutStrategy`
+  - `TRENDING (ADX >= 30)` -> `TrendPullbackStrategy`
+- **ML Meta-Filter (`MLMetaFilter`)**:
+  - Ensemble of **Scikit-learn `HistGradientBoostingClassifier`** + **XGBoost `XGBClassifier`** trained via Marcos López de Prado Meta-Labeling on 30 stationary multi-timeframe & regime features.
+  - Evaluates `P(TP +1.4% hit before SL -0.9% net of 0.08% Binance fees)` on each Quant setup.
+- **Independent Risk Management (`IndependentRiskEngine`)**:
+  - Hard Take Profit: **`+1.4%`** | Hard Stop Loss: **`-0.9%`** (`1.56:1 R:R`)
+  - 2-Stage Trailing Protection: Break-Even @ **`+1.1%`** (`+0.12%` fee lock) -> Profit Lock @ **`+1.25%`** (`+0.60%` lock)
+  - Hard Pre-Trade Vetoes: Max Drawdown Halt (`15%`), Daily Loss Halt (`5%`), Leverage Cap (`10x`), Min/Max Notional & Cooldown checks.
+
+---
+
+## 3. Commands
+
+### Train Quant + ML Meta-Model (Scikit-learn + XGBoost)
 ```bash
-python -m unittest discover tests
+python scripts/train_meta_model.py
 ```
 
-### Audit Unseen 30% Out-of-Sample Performance (With 0.08% Binance Fees)
+### Run Unseen 30% Out-of-Sample Backtest Audit (with 0.08% Binance Fees)
 ```bash
-python backtest.py --dataset data/ethusdt_5m_6months.json --oos --threshold 0.56 --fee 0.0008
+python backtest.py --oos --threshold 0.52 --fee 0.0008
 ```
 
-### Run Live Production on EC2 (`tmux`)
+### Run Automated Test Suite
 ```bash
-git pull
-source venv/bin/activate
-python bot.py --env prod
+python -m unittest discover tests -v
+```
+
+### Start Autonomous Trading Engine
+```bash
+python bot.py --env dev
 ```

@@ -22,18 +22,18 @@ def load_dotenv_file(filepath: str, override: bool = True):
 
 @dataclass
 class BaseConfig:
-    """Core quantitative trading configuration registry (Sikander 2.0 ML-Native)."""
+    """Core quantitative + ML trading configuration registry (Sikander Institutional Quant+ML)."""
     app_env: str = "dev"
     symbols: List[str] = field(default_factory=lambda: ["ETHUSDT"])
     interval: str = "5m"
     leverage: int = 3
-    strategy_mode: str = "ml_alpha"
+    strategy_mode: str = "quant_ml"
 
-    # Statistical VWAP & Bands (Features)
+    # Statistical VWAP & Bands (Features + Quant Signals)
     vwap_period: int = 288
     vwap_band_mult: float = 1.5
 
-    # Momentum & Volatility (Features)
+    # Momentum & Volatility (Features + Quant Signals)
     rsi_period: int = 14
     rsi_min: float = 50.0
     rsi_max_long: float = 68.0
@@ -44,35 +44,44 @@ class BaseConfig:
     adx_range_threshold: float = 20.0
     adx_trend_threshold: float = 30.0
 
-    # Trend Filtering EMAs (Features)
+    # Trend Filtering EMAs (Features + Quant Signals)
     ema_fast_period: int = 20
     ema_slow_period: int = 200
     ema_macro_period: int = 288
     ema_slope_lookback: int = 12
 
-    # Risk Management & Multi-Stage Trailing Stops
-    sl_pct: float = 0.010
-    tp_pct_min: float = 0.015
+    # Independent Risk Management & Multi-Stage Trailing Stops (TP 1.4% / SL 0.9%)
+    sl_pct: float = 0.009
+    tp_pct_min: float = 0.014
     cooldown_candles: int = 1
-    breakeven_trigger_pct: float = 0.006
-    breakeven_buffer_pct: float = 0.0008
-    profit_lock_trigger_pct: float = 0.010
-    profit_lock_target_pct: float = 0.004
+    breakeven_trigger_pct: float = 0.011
+    breakeven_buffer_pct: float = 0.0012
+    profit_lock_trigger_pct: float = 0.0125
+    profit_lock_target_pct: float = 0.006
+    max_allowed_leverage: int = 10
+    max_daily_loss_pct: float = 0.05
+    max_drawdown_pct: float = 0.15
+    max_position_notional_usdt: float = 50000.0
 
-    # ML-Native Direct Alpha Strategy Parameters
+    # Quant + ML Meta-Labeling Parameters
     use_ml_filter: bool = True
-    ml_model_path: str = "models/ml_alpha_model.joblib"
-    ml_confidence_threshold: float = 0.56
+    ml_model_path: str = "models/meta_model.joblib"
+    ml_confidence_threshold: float = 0.52
     ml_edge_margin: float = 0.03
     min_atr_pct: float = 0.0008
 
-    # Capital Allocation
+    # Capital Allocation (PMS)
     min_wallet_balance: float = 5.0
     wallet_risk_fraction: float = 1.0
+    sim_wallet_balance: float = 100.0
 
-    # Connectivity
+    # Data Storage (Portable SQLite)
+    db_path: str = "data/sikander.db"
+
+    # Connectivity (Market Data & EMS)
     trading_mode: str = "paper"
     data_feed: str = "auto"
+    proxy: str = ""
     api_key: str = ""
     api_secret: str = ""
     base_url: str = "https://fapi.binance.com"

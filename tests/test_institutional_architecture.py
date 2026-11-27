@@ -1,0 +1,69 @@
+import unittest
+from unittest.mock import MagicMock
+from config.base_config import BaseConfig
+from src.storage.database import TradingDatabase
+from src.pms.portfolio import PortfolioManager
+from src.risk.risk_engine import IndependentRiskEngine
+from src.oms.order_manager import OrderManager, OrderStatus
+from src.ems.execution_engine import BinanceExecutionEngine
+from src.post_trade.post_trade import PostTradeSystem
+
+
+class TestInstitutionalArchitecture(unittest.TestCase):
+    def setUp(self):
+        self.cfg = BaseConfig()
+        self.db = TradingDatabase(db_path=":memory:")
+        self.pms = PortfolioManager(self.cfg, initial_balance=500.0, db=self.db)
+        self.risk = IndependentRiskEngine(self.cfg, db=self.db)
+        self.oms = OrderManager(db=self.db)
+        self.mock_ex = MagicMock()
+        self.mock_ex.create_market_order.return_value = {"orderId": "ord-1"}
+        self.mock_ex.place_algo_order.side_effect = ["sl-1", "tp-1"]
+        self.ems = BinanceExecutionEngine(self.mock_ex, self.oms)
+        self.post_trade = PostTradeSystem("ETHUSDT", pms=self.pms, oms=self.oms, db=self.db)
+
+    def test_risk_veto_drawdown_and_daily_loss_circuit_breakers(self):
+        # Normal approved check
+        ok = self.risk.pre_trade_check(
+            symbol="ETHUSDT", side="BUY", quantity=0.5, price=2000.0,
+            balance=500.0, min_notional=5.0, in_trade=False, cooldown=0,
+            exchange_position=0.0, drawdown_pct=0.02, daily_pnl_pct=-0.01
+        )
+        self.assertTrue(ok.approved)
+
+        # Daily loss breach -> halt
+        veto = self.risk.pre_trade_check(
+            symbol="ETHUSDT", side="BUY", quantity=0.5, price=2000.0,
+            balance=500.0, min_notional=5.0, in_trade=False, cooldown=0,
+            exchange_position=0.0, drawdown_pct=0.06, daily_pnl_pct=-0.06
+        )
+        self.assertFalse(veto.approved)
+        self.assertEqual(veto.code, "DAILY_LOSS_HALT")
+        self.assertTrue(self.risk.halted)
+        self.assertGreaterEqual(self.db.get_counts()["risk_events"], 1)
+
+    def test_oms_ems_and_post_trade_reconciliation(self):
+        entry = self.ems.submit_market_entry("ETHUSDT", "BUY", 0.5, 2000.0)
+        self.assertEqual(entry.status, OrderStatus.FILLED)
+
+        targets = self.risk.calculate_targets("BUY", 2000.0, tick_size=0.01)
+        self.assertAlmostEqual(targets.take_profit, 2028.0, places=2)
+        self.assertAlmostEqual(targets.stop_loss, 1982.0, places=2)
+
+        sl = self.ems.submit_conditional_bracket("ETHUSDT", "SELL", "STOP_MARKET", targets.stop_loss, 0.5, entry.client_order_id)
+        tp = self.ems.submit_conditional_bracket("ETHUSDT", "SELL", "TAKE_PROFIT_MARKET", targets.take_profit, 0.5, entry.client_order_id)
+        self.oms.register_bracket(entry.client_order_id, sl.client_order_id, tp.client_order_id)
+
+        summary = self.post_trade.reconcile_closed_position(
+            side="BUY", entry_price=2000.0, exit_price=2028.0, quantity=0.5, exit_reason="TAKE_PROFIT", leverage=3
+        )
+        self.assertGreater(summary.net_pnl, 0.0)
+        self.assertGreater(self.pms.current_balance, 500.0)
+        counts = self.db.get_counts()
+        self.assertEqual(counts["orders"], 3)
+        self.assertEqual(counts["trades"], 1)
+        self.assertEqual(counts["reconciliations"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

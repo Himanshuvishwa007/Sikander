@@ -19,6 +19,10 @@ environments/.env.prod.local
 # Logs & Data
 *.log
 bot.log
+*.db
+*.db-journal
+data/test_trades.csv
+data/test_candles_*.csv
 
 # OS
 .DS_Store

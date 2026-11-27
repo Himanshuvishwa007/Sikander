@@ -29,8 +29,8 @@ class TradeTargets:
     take_profit: float
     stop_loss: float
     risk_reward_ratio: float
-    tp_pct: float = 0.015
-    sl_pct: float = 0.010
+    tp_pct: float = 0.014
+    sl_pct: float = 0.009
 
 
 class BaseStrategy(ABC):
@@ -81,8 +81,8 @@ class BaseStrategy(ABC):
     ) -> TradeTargets:
         tick_dec = Decimal(str(tick_size))
         entry_dec = Decimal(str(entry_price))
-        sl_pct_val = float(getattr(self.config, "sl_pct", 0.010))
-        tp_pct_val = float(getattr(self.config, "tp_pct_min", 0.015))
+        sl_pct_val = float(getattr(self.config, "sl_pct", 0.009))
+        tp_pct_val = float(getattr(self.config, "tp_pct_min", 0.014))
         sl_pct_dec = Decimal(str(sl_pct_val))
         tp_pct_dec = Decimal(str(tp_pct_val))
 
@@ -119,10 +119,10 @@ class BaseStrategy(ABC):
         tick_size: float
     ) -> Optional[float]:
         """2-Stage Trailing Profit Protection (Break-Even + Fee Cushion -> Profit Lock)."""
-        trigger_pct = getattr(self.config, "breakeven_trigger_pct", 0.006)
-        buffer_pct = getattr(self.config, "breakeven_buffer_pct", 0.0008)
-        profit_lock_trigger = getattr(self.config, "profit_lock_trigger_pct", 0.010)
-        profit_lock_target = getattr(self.config, "profit_lock_target_pct", 0.004)
+        trigger_pct = getattr(self.config, "breakeven_trigger_pct", 0.011)
+        buffer_pct = getattr(self.config, "breakeven_buffer_pct", 0.0012)
+        profit_lock_trigger = getattr(self.config, "profit_lock_trigger_pct", 0.0125)
+        profit_lock_target = getattr(self.config, "profit_lock_target_pct", 0.006)
 
         tick_dec = Decimal(str(tick_size))
         entry_dec = Decimal(str(entry_price))
@@ -285,16 +285,67 @@ class TrendPullbackStrategy(BaseStrategy):
         return None
 
 
+class VolumeExhaustionStrategy(BaseStrategy):
+    """
+    Quant Setup: Volume & Range Exhaustion Fade.
+    Fades overextended 5m liquidity spikes at 8h Donchian extremes (pos_8h < 0.10 / > 0.90)
+    with RSI exhaustion and minimum ATR fee-coverage floor.
+    """
+
+    def evaluate_signal(self, close: float, indicators: IndicatorValues, open_price: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None, volume: Optional[float] = None) -> Optional[str]:
+        if not indicators.is_alpha_ready:
+            return None
+        f = indicators.to_alpha_feature_dict()
+        if f.get("atr_pct", 0.0) < 0.0012:
+            return None
+        if f.get("volume_ratio", 0.0) > 1.8 and f.get("range_atr", 0.0) > 1.3:
+            if f.get("pos_8h", 0.5) < 0.10 and f.get("rsi", 50.0) < 35.0:
+                return "BUY"
+            if f.get("pos_8h", 0.5) > 0.90 and f.get("rsi", 50.0) > 65.0:
+                return "SELL"
+        return None
+
+
+class VwapZMeanReversionStrategy(BaseStrategy):
+    """
+    Quant Setup: Statistical VWAP Z-Score Mean Reversion.
+    Enters counter-trend reversals when price is stretched beyond +/-1.8 std from VWAP,
+    confirmed by RSI extreme and reversal candle body.
+    """
+
+    def evaluate_signal(self, close: float, indicators: IndicatorValues, open_price: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None, volume: Optional[float] = None) -> Optional[str]:
+        if not indicators.is_alpha_ready:
+            return None
+        f = indicators.to_alpha_feature_dict()
+        if f.get("atr_pct", 0.0) < 0.0012:
+            return None
+        z = f.get("vwap_zscore", 0.0)
+        rsi_val = f.get("rsi", 50.0)
+        body = f.get("body_ratio", 0.0)
+        if z < -1.8 and rsi_val < 35.0 and body > 0.10:
+            return "BUY"
+        if z > 1.8 and rsi_val > 65.0 and body < -0.10:
+            return "SELL"
+        return None
+
+
 class AdaptiveMultiRegimeStrategy(BaseStrategy):
-    """Legacy Rules Baseline Strategy kept solely for comparative backtesting."""
+    """
+    Quantitative Multi-Regime Setup Generator + Optional ML Meta-Filter.
+    Routes RANGING regimes to VwapZMeanReversion and BREAKOUT/TRENDING spikes
+    to VolumeExhaustionStrategy, then gates candidates through MLMetaFilter.
+    """
     def __init__(self, config: Any, ml_filter: Optional[Any] = None):
         super().__init__(config)
         self.breakout_strategy = VwapBreakoutStrategy(config)
-        self.mean_reversion_strategy = MeanReversionStrategy(config)
+        self.mean_reversion_strategy = VwapZMeanReversionStrategy(config)
+        self.exhaustion_strategy = VolumeExhaustionStrategy(config)
         self.trend_strategy = TrendPullbackStrategy(config)
         self.ml_filter = ml_filter
         self.last_active_regime: Optional[MarketRegime] = None
+        self.last_setup_name: str = "NONE"
         self.last_ml_confidence: Optional[float] = None
+        self.last_ml_reason: str = ""
 
     def detect_regime(self, indicators: IndicatorValues) -> MarketRegime:
         adx_val = indicators.adx if indicators.adx is not None else 22.0
@@ -304,11 +355,68 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
             return MarketRegime.TRENDING
         return MarketRegime.BREAKOUT
 
-    def evaluate_signal(self, close: float, indicators: IndicatorValues, open_price: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None, volume: Optional[float] = None) -> Optional[str]:
+    @staticmethod
+    def regime_to_code(regime: MarketRegime) -> float:
+        if regime == MarketRegime.RANGING:
+            return 0.0
+        if regime == MarketRegime.BREAKOUT:
+            return 1.0
+        return 2.0
+
+    def evaluate_quant_candidate(
+        self,
+        close: float,
+        indicators: IndicatorValues,
+        open_price: Optional[float] = None,
+        high: Optional[float] = None,
+        low: Optional[float] = None,
+        volume: Optional[float] = None,
+    ) -> Optional[str]:
+        """Runs quantitative setup rules without ML filtering."""
         regime = self.detect_regime(indicators)
         self.last_active_regime = regime
+
+        # Primary high-edge setup: Volume & Donchian Exhaustion Fade
+        sig_exh = self.exhaustion_strategy.evaluate_signal(close, indicators, open_price, high, low, volume)
+        if sig_exh:
+            self.last_setup_name = "VOLUME_EXHAUSTION_FADE"
+            return sig_exh
+
+        # Secondary setup in ranging/low-ADX regimes: VWAP Z-Score Mean Reversion
         if regime == MarketRegime.RANGING:
-            return self.mean_reversion_strategy.evaluate_signal(close, indicators, open_price, high, low)
-        elif regime == MarketRegime.TRENDING:
-            return self.trend_strategy.evaluate_signal(close, indicators, open_price, high, low)
-        return self.breakout_strategy.evaluate_signal(close, indicators, open_price, high, low)
+            sig_mr = self.mean_reversion_strategy.evaluate_signal(close, indicators, open_price, high, low, volume)
+            if sig_mr:
+                self.last_setup_name = "VWAP_Z_MEAN_REVERSION"
+                return sig_mr
+
+        self.last_setup_name = "NONE"
+        return None
+
+    def evaluate_signal(self, close: float, indicators: IndicatorValues, open_price: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None, volume: Optional[float] = None) -> Optional[str]:
+        raw_sig = self.evaluate_quant_candidate(close, indicators, open_price, high, low, volume)
+        if not raw_sig:
+            self.last_ml_confidence = None
+            self.last_ml_reason = "NO_QUANT_SETUP"
+            return None
+
+        use_ml = getattr(self.config, "use_ml_filter", True)
+        if use_ml and self.ml_filter is not None:
+            th = getattr(self.config, "ml_confidence_threshold", 0.52)
+            regime_code = self.regime_to_code(self.last_active_regime or MarketRegime.BREAKOUT)
+            approved, conf, reason = self.ml_filter.evaluate_trade(
+                indicators=indicators,
+                close=close,
+                volume=volume if volume is not None else 0.0,
+                side=raw_sig,
+                threshold=th,
+                regime_code=regime_code,
+            )
+            self.last_ml_confidence = conf
+            self.last_ml_reason = reason
+            if not approved:
+                return None
+            return raw_sig
+
+        self.last_ml_confidence = 1.0
+        self.last_ml_reason = "QUANT_ONLY"
+        return raw_sig

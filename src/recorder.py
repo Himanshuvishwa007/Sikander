@@ -8,7 +8,7 @@ import os
 import csv
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import dataclass, asdict
 from typing import Optional, Dict, Any, List
 
@@ -99,7 +99,7 @@ class DataRecorder:
             "initial_balance": 1000.0,
             "current_balance": 1000.0,
             "return_on_capital_pct": 0.0,
-            "updated_at": datetime.utcnow().isoformat()
+            "updated_at": datetime.now(timezone.utc).isoformat()
         }
 
         self._init_trades_csv()
@@ -181,7 +181,7 @@ class DataRecorder:
     ) -> TradeRecord:
         """Records a new trade entry."""
         self._trade_counter += 1
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         notional = entry_price * quantity
         margin = notional / leverage if leverage > 0 else notional
 
@@ -217,7 +217,7 @@ class DataRecorder:
         if not trade:
             return None
 
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         trade.exit_time = now.strftime("%Y-%m-%d %H:%M:%S")
         trade.exit_price = exit_price
         trade.exit_reason = exit_reason
@@ -284,7 +284,7 @@ class DataRecorder:
         self.metrics["return_on_capital_pct"] = round(
             ((current_balance - init_bal) / init_bal * 100.0) if init_bal > 0 else 0.0, 2
         )
-        self.metrics["updated_at"] = datetime.utcnow().isoformat()
+        self.metrics["updated_at"] = datetime.now(timezone.utc).isoformat()
 
         # Save metrics JSON
         try:

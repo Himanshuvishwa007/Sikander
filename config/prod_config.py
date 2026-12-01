@@ -46,7 +46,7 @@ class ProdConfig(BaseConfig):
         cfg.db_path = os.getenv("DB_PATH", "data/sikander_prod.db")
         cfg.base_url = os.getenv("BASE_URL", "https://fapi.binance.com")
         cfg.ws_base_url = os.getenv("WS_BASE_URL", "wss://fstream.binance.com/ws")
-        cfg.data_feed = os.getenv("FEED_MODE", os.getenv("DATA_FEED", "auto")).lower()
+        cfg.data_feed = os.getenv("FEED_MODE", os.getenv("DATA_FEED", "rest")).lower()
         cfg.proxy = os.getenv("PROXY", "")
         cfg.position_poll_interval = float(os.getenv("POSITION_POLL_INTERVAL", "3.0"))
         cfg.api_key = os.getenv("BINANCE_LIVE_API_KEY", os.getenv("BINANCE_API_KEY", ""))

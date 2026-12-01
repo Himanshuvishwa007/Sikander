@@ -64,6 +64,37 @@ class TestInstitutionalArchitecture(unittest.TestCase):
         self.assertEqual(counts["trades"], 1)
         self.assertEqual(counts["reconciliations"], 1)
 
+    def test_preload_excludes_open_candle_and_prevents_rest_duplicate(self):
+        from src.engine import SikanderEngine
+        from src.ml_filter import MLMetaFilter
+
+        self.mock_ex.get_symbol_filters.return_value = {"step": 0.001, "tick": 0.01, "min_notional": 5.0}
+        # 40 closed candles (ts 1000..40000) + 1 trailing unclosed candle (ts 41000)
+        klines = [
+            [1000 * (i + 1), 2000.0, 2005.0, 1995.0, 2001.0, 100.0]
+            for i in range(41)
+        ]
+        self.mock_ex.fetch_klines.return_value = klines
+
+        engine = SikanderEngine(
+            symbol="ETHUSDT",
+            config=self.cfg,
+            exchange=self.mock_ex,
+            ml_filter=MLMetaFilter(model_path="models/non_existent.joblib"),
+            db=self.db,
+        )
+        engine.preload_data()
+        # Should warm up only the 40 closed candles and exclude ts=41000
+        self.assertEqual(engine.indicators.candle_count, 40)
+        self.assertEqual(engine.market_data.last_candle_ts, 40000)
+
+        # Run one iteration of run_rest_polling and ensure it does NOT duplicate ts=40000
+        self.mock_ex.fetch_klines.return_value = [klines[-3], klines[-2], klines[-1]]
+        engine.on_kline = MagicMock()
+        engine.stop_event.wait = MagicMock(side_effect=lambda _: engine.stop_event.set())
+        engine.run_rest_polling(fallback_duration_sec=60)
+        engine.on_kline.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

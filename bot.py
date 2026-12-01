@@ -62,7 +62,7 @@ def main():
     log.info(f" Symbol: {config.symbols[0]} | Mode: {config.trading_mode.upper()} | Leverage: {config.leverage}x")
     log.info(f" Alpha: Quant Multi-Regime + ML Meta-Filter ({config.strategy_mode.upper()}) | Feed: {config.data_feed.upper()}")
     log.info(f" Risk: TP=+{config.tp_pct_min*100:.1f}% | SL=-{config.sl_pct*100:.1f}% (R:R={rr:.2f}:1)")
-    log.info(f" Trailing: BreakEven @ +{config.breakeven_trigger_pct*100:.1f}%, ProfitLock @ +{config.profit_lock_trigger_pct*100:.1f}%")
+    log.info(f" Trailing: BreakEven @ +{config.breakeven_trigger_pct*100:.1f}%, ProfitLock @ +{config.profit_lock_trigger_pct*100:.2f}%")
     log.info(f" ML Meta-Filter Threshold: {config.ml_confidence_threshold*100:.1f}% | Storage: {config.db_path}")
     log.info("=" * 76)
 

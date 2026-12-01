@@ -548,7 +548,7 @@ class SikanderEngine:
         log.info(
             f"[{self.symbol}] BOT STARTED | Architecture=Quant+ML Meta-Labeling | "
             f"SL=-{self.config.sl_pct*100:.1f}% | TP=+{self.config.tp_pct_min*100:.1f}% ({rr_str}) | "
-            f"BreakEven=+{self.config.breakeven_trigger_pct*100:.1f}% | ProfitLock=+{self.config.profit_lock_trigger_pct*100:.1f}%"
+            f"BreakEven=+{self.config.breakeven_trigger_pct*100:.1f}% | ProfitLock=+{self.config.profit_lock_trigger_pct*100:.2f}%"
         )
 
         if self.config.data_feed == "rest":
@@ -658,7 +658,7 @@ class SikanderEngine:
     def run_rest_polling(self, fallback_duration_sec: int = 300) -> None:
         """Resilient REST Polling Fallback checking Binance every 5 seconds."""
         start_time = time.time()
-        last_processed_ts = 0
+        last_processed_ts = self.market_data.last_candle_ts
         log.info(f"[{self.symbol}] REST Polling active (checking every 5s)...")
 
         while not self.stop_event.is_set():

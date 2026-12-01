@@ -41,17 +41,19 @@ class MarketDataPlatform:
         self.last_candle_ts: int = 0
 
     def preload_history(self, limit: Optional[int] = None) -> IndicatorValues:
-        """Fetches historical klines from Binance REST API to warm up indicator buffers."""
+        """Fetches historical klines from Binance REST API and warms up strictly closed candles."""
         lookback = limit or self.config.vwap_period
         log.info(f"[{self.symbol}] [MarketData] Preloading {lookback} historical candles ({self.config.interval})...")
         klines = self.exchange.fetch_klines(
             symbol=self.symbol,
             interval=self.config.interval,
-            limit=lookback,
+            limit=lookback + 1,
         )
-        vals = self.indicators.warmup(klines)
-        if klines:
-            last_k = klines[-1]
+        # Exclude the trailing currently-forming (unclosed) candle so indicators stay strictly causal
+        closed_klines = klines[:-1] if klines and len(klines) > 1 else klines
+        vals = self.indicators.warmup(closed_klines)
+        if closed_klines:
+            last_k = closed_klines[-1]
             if isinstance(last_k, (list, tuple)) and len(last_k) > 0:
                 self.last_candle_ts = int(last_k[0])
         return vals

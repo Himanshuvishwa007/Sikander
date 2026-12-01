@@ -10,9 +10,11 @@ ENV/
 .venv
 
 # Environments & Secrets
-environments/.env.dev.local
-environments/.env.test.local
-environments/.env.prod.local
+.env
+.env.*
+**/.env
+**/.env.*
+environments/.env*
 *.pem
 *.key
 

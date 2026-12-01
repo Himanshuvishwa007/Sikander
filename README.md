@@ -59,3 +59,10 @@ python -m unittest discover tests -v
 ```bash
 python bot.py --env dev
 ```
+### Start live Trading Engine
+```bash
+tmux new -s sikander
+cd ~/Sikander && source venv/bin/activate
+python bot.py --env prod 2>&1 | tee -a bot.log
+```
+

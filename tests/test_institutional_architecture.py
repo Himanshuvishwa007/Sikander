@@ -95,6 +95,32 @@ class TestInstitutionalArchitecture(unittest.TestCase):
         engine.run_rest_polling(fallback_duration_sec=60)
         engine.on_kline.assert_not_called()
 
+    def test_live_mode_small_balance_does_not_trigger_false_drawdown_halt(self):
+        from config import get_config
+        from src.engine import SikanderEngine
+        from src.ml_filter import MLMetaFilter
+
+        prod_cfg = get_config("prod")
+        prod_cfg.leverage = 4
+        self.mock_ex.get_symbol_filters.return_value = {"step": 0.001, "tick": 0.01, "min_notional": 20.0}
+        self.mock_ex.get_position.return_value = 0.0
+        self.mock_ex.get_balance.return_value = 6.0  # $6 live wallet @ 3-4x leverage (< $100 sim default)
+        self.mock_ex.get_position_entry.return_value = 1700.0
+        self.mock_ex.create_market_order.return_value = {"orderId": "mkt-live-1"}
+        self.mock_ex.place_algo_order.side_effect = ["sl-live-1", "tp-live-1"]
+
+        engine = SikanderEngine(
+            symbol="ETHUSDT",
+            config=prod_cfg,
+            exchange=self.mock_ex,
+            ml_filter=MLMetaFilter(model_path="models/non_existent.joblib"),
+            db=self.db,
+        )
+        engine.place_trade(side="SELL", price=1700.0, ml_confidence=0.60)
+        self.assertFalse(engine.risk_engine.halted)
+        self.assertAlmostEqual(engine.pms.current_drawdown_pct, 0.0)
+        self.assertTrue(engine.in_trade)
+
 
 if __name__ == "__main__":
     unittest.main()

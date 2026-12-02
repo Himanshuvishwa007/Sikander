@@ -26,6 +26,7 @@ class PortfolioManager:
     def __init__(self, config: Any, initial_balance: float = 100.0, db: Optional[Any] = None):
         self.config = config
         self.db = db
+        self._has_synced_exchange: bool = float(initial_balance) > 0
         self.initial_balance = float(initial_balance)
         self.current_balance = float(initial_balance)
         self.peak_equity = float(initial_balance)
@@ -37,7 +38,15 @@ class PortfolioManager:
     def sync_balance(self, exchange_balance: float) -> None:
         """Updates portfolio balance from exchange wallet query."""
         if exchange_balance > 0:
-            self.current_balance = float(exchange_balance)
+            bal = float(exchange_balance)
+            if not self._has_synced_exchange:
+                # Anchor baseline equity to actual live exchange wallet on first sync
+                self.initial_balance = bal
+                self.peak_equity = bal
+                self.daily_start_balance = bal
+                self._has_synced_exchange = True
+
+            self.current_balance = bal
             if self.current_balance > self.peak_equity:
                 self.peak_equity = self.current_balance
             if self.daily_start_balance <= 0:

@@ -93,7 +93,10 @@ class SikanderEngine:
         self.last_alpha_signal: Optional[AlphaSignal] = None
 
         # 4. Portfolio Management System (PMS)
-        init_bal = float(getattr(config, "sim_wallet_balance", 100.0))
+        # In live/testnet modes, defer baseline equity until first exchange balance sync
+        # so small live accounts do not trigger false drawdown halts against sim_wallet_balance.
+        trading_mode = str(getattr(config, "trading_mode", "paper")).lower()
+        init_bal = 0.0 if trading_mode in ("live", "testnet") else float(getattr(config, "sim_wallet_balance", 100.0))
         self.pms = PortfolioManager(config=config, initial_balance=init_bal, db=self.db)
 
         # 5. Independent Risk Management System (TP 1.4% / SL 0.9%)
@@ -535,6 +538,10 @@ class SikanderEngine:
         """Main execution loop."""
         log.info(f"[{self.symbol}] Initializing leverage to {self.config.leverage}x...")
         self.exchange.set_leverage(symbol=self.symbol, leverage=self.config.leverage)
+        live_bal = self.exchange.get_balance()
+        if live_bal and live_bal > 0:
+            self.pms.sync_balance(live_bal)
+            log.info(f"[{self.symbol}] Synced account equity: {live_bal:.2f} USDT")
         self.preload_data()
 
         monitor_thread = threading.Thread(

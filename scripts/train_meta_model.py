@@ -1,13 +1,12 @@
 """
-Sikander Quant + ML Meta-Model Training Pipeline (Scikit-learn + XGBoost).
+Sikander Quant + ML Meta-Model Training Pipeline (Compact Scikit-learn + XGBoost).
 Implements Marcos López de Prado's Meta-Labeling framework on historical Binance 5m candles:
-1. Runs Quantitative Multi-Regime Strategy (MeanReversion, VwapBreakout, TrendPullback)
-   to generate candidate trade setups.
+1. Runs VolumeExhaustionStrategy to generate Quant candidate setups.
 2. Labels each Quant setup with exact Risk Engine outcomes (TP +1.4% / SL -0.9% + 2-stage trailing,
    net of 0.08% Binance round-trip fees).
-3. Extracts 30 stationary multi-timeframe & quant-regime features (28 Alpha features + side_code + regime_code).
+3. Extracts 8 compact, low-variance stationary features to eliminate overfitting on limited setups.
 4. Enforces strict 70% Train / 30% Out-of-Sample Holdout Split with a 50-bar purge gap.
-5. Trains regularized Scikit-learn (HistGradientBoosting) + XGBoost (XGBClassifier) ensemble.
+5. Trains regularized Scikit-learn L2 LogisticRegression + shallow XGBoost ensemble.
 6. Exports models/meta_model.joblib, models/meta_model_oos_eval.joblib, and models/model_metadata.json.
 """
 
@@ -15,14 +14,16 @@ import os
 import sys
 import json
 import logging
-from typing import List, Dict, Tuple, Any
+from typing import List, Dict, Any
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import (
     accuracy_score, precision_score, recall_score, roc_auc_score, confusion_matrix, brier_score_loss
 )
-from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import make_pipeline
 from sklearn.inspection import permutation_importance
 import joblib
 
@@ -39,7 +40,7 @@ sys.path.insert(0, REPO_ROOT)
 from config.base_config import BaseConfig
 from src.indicators import IndicatorTracker
 from src.strategy import AdaptiveMultiRegimeStrategy
-from src.ml_filter import META_ALPHA_FEATURE_COLUMNS
+from src.ml_filter import COMPACT_META_FEATURE_COLUMNS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("TrainMetaModel")
@@ -101,7 +102,7 @@ def simulate_setup_outcome(
 
 
 def extract_meta_dataset(candle_files: List[str], config: BaseConfig) -> pd.DataFrame:
-    """Runs Quant Multi-Regime Strategy and labels each setup with exact Risk Engine outcome."""
+    """Runs Quant setup generator and labels each setup with exact Risk Engine outcome."""
     strat = AdaptiveMultiRegimeStrategy(config=config, ml_filter=None)
     samples = []
 
@@ -145,8 +146,6 @@ def extract_meta_dataset(candle_files: List[str], config: BaseConfig) -> pd.Data
                 continue
 
             feat["side_code"] = 1.0 if sig == "BUY" else 0.0
-            feat["regime_code"] = strat.regime_to_code(strat.last_active_regime)
-
             net_ret = simulate_setup_outcome(candles, i, sig, config, fee_rt=0.0008, horizon_candles=96)
             feat["net_ret"] = net_ret
             feat["target"] = 1 if net_ret > 0.0002 else 0
@@ -163,18 +162,12 @@ def extract_meta_dataset(candle_files: List[str], config: BaseConfig) -> pd.Data
 
 
 def fit_meta_ensemble(X: np.ndarray, y: np.ndarray) -> Dict[str, Any]:
-    """Fits regularized Scikit-learn HistGradientBoosting + XGBoost meta-ensemble."""
-    hgb = HistGradientBoostingClassifier(
-        max_iter=70,
-        max_depth=3,
-        max_leaf_nodes=6,
-        learning_rate=0.03,
-        min_samples_leaf=30,
-        l2_regularization=10.0,
-        class_weight="balanced",
-        random_state=42,
+    """Fits regularized Scikit-learn L2 LogisticRegression + shallow XGBoost meta-ensemble."""
+    lr_model = make_pipeline(
+        StandardScaler(),
+        LogisticRegression(C=0.05, class_weight="balanced", max_iter=500, random_state=42),
     )
-    hgb.fit(X, y)
+    lr_model.fit(X, y)
 
     xgb_model = None
     if HAS_XGB and XGBClassifier is not None:
@@ -182,13 +175,13 @@ def fit_meta_ensemble(X: np.ndarray, y: np.ndarray) -> Dict[str, Any]:
         neg = max(int(np.sum(y == 0)), 1)
         scale_pw = neg / pos
         xgb_model = XGBClassifier(
-            n_estimators=75,
-            max_depth=3,
+            n_estimators=40,
+            max_depth=2,
             learning_rate=0.03,
             subsample=0.8,
             colsample_bytree=0.8,
             min_child_weight=15,
-            reg_lambda=8.0,
+            reg_lambda=15.0,
             scale_pos_weight=scale_pw,
             eval_metric="logloss",
             random_state=42,
@@ -197,23 +190,23 @@ def fit_meta_ensemble(X: np.ndarray, y: np.ndarray) -> Dict[str, Any]:
 
     return {
         "xgb_model": xgb_model,
-        "hgb_model": hgb,
+        "lr_model": lr_model,
         "xgb_weight": 0.50 if xgb_model is not None else 0.0,
-        "hgb_weight": 0.50 if xgb_model is not None else 1.0,
-        "feature_columns": list(META_ALPHA_FEATURE_COLUMNS),
+        "lr_weight": 0.50 if xgb_model is not None else 1.0,
+        "feature_columns": list(COMPACT_META_FEATURE_COLUMNS),
     }
 
 
 def predict_ensemble(bundle: Dict[str, Any], X: np.ndarray) -> np.ndarray:
-    p_hgb = bundle["hgb_model"].predict_proba(X)[:, 1]
+    p_lr = bundle["lr_model"].predict_proba(X)[:, 1]
     if bundle.get("xgb_model") is not None:
         p_xgb = bundle["xgb_model"].predict_proba(X)[:, 1]
-        return np.clip(bundle["xgb_weight"] * p_xgb + bundle["hgb_weight"] * p_hgb, 0.0, 1.0)
-    return np.clip(p_hgb, 0.0, 1.0)
+        return np.clip(bundle["xgb_weight"] * p_xgb + bundle["lr_weight"] * p_lr, 0.0, 1.0)
+    return np.clip(p_lr, 0.0, 1.0)
 
 
 def train_and_export_meta_model():
-    """Trains Quant + ML Meta-Classifier and writes production & OOS models + metadata."""
+    """Trains compact Quant + ML Meta-Classifier and writes production & OOS models + metadata."""
     cfg = BaseConfig()
     candle_files = [os.path.join(REPO_ROOT, "data", "ethusdt_5m_6months.json")]
     if not os.path.exists(candle_files[0]):
@@ -231,7 +224,6 @@ def train_and_export_meta_model():
         log.error("Insufficient Quant setups to train model.")
         return
 
-    # Strict chronological split aligned with 70% candle boundary & 50-bar purge gap
     df_train = df[df["candle_idx"] < (oos_candle_boundary - 50)].copy().reset_index(drop=True)
     df_test = df[df["candle_idx"] >= oos_candle_boundary].copy().reset_index(drop=True)
 
@@ -240,12 +232,11 @@ def train_and_export_meta_model():
         f"Unseen 30% OOS Test={len(df_test)} Quant setups"
     )
 
-    X_train = df_train[META_ALPHA_FEATURE_COLUMNS].to_numpy(dtype=np.float32)
+    X_train = df_train[COMPACT_META_FEATURE_COLUMNS].to_numpy(dtype=np.float32)
     y_train = df_train["target"].to_numpy(dtype=np.int64)
-    X_test = df_test[META_ALPHA_FEATURE_COLUMNS].to_numpy(dtype=np.float32)
+    X_test = df_test[COMPACT_META_FEATURE_COLUMNS].to_numpy(dtype=np.float32)
     y_test = df_test["target"].to_numpy(dtype=np.int64)
 
-    # Walk-Forward Cross Validation on Train Split
     tscv = TimeSeriesSplit(n_splits=3)
     cv_scores = []
     for fold, (tr_idx, val_idx) in enumerate(tscv.split(X_train)):
@@ -266,7 +257,6 @@ def train_and_export_meta_model():
         })
         log.info(f"Train Fold {fold+1} | Acc={acc*100:.1f}% | Prec={prec*100:.1f}% | Rec={rec*100:.1f}% | AUC={auc:.3f}")
 
-    # Train OOS evaluation bundle strictly on 70% Train set
     oos_bundle = fit_meta_ensemble(X_train, y_train)
     test_probs = predict_ensemble(oos_bundle, X_test)
     test_preds = (test_probs >= 0.50).astype(int)
@@ -287,8 +277,7 @@ def train_and_export_meta_model():
     oos_model_path = os.path.join(model_dir, "meta_model_oos_eval.joblib")
     joblib.dump(oos_bundle, oos_model_path)
 
-    # Fit final production bundle on full history
-    X_full = df[META_ALPHA_FEATURE_COLUMNS].to_numpy(dtype=np.float32)
+    X_full = df[COMPACT_META_FEATURE_COLUMNS].to_numpy(dtype=np.float32)
     y_full = df["target"].to_numpy(dtype=np.int64)
     final_bundle = fit_meta_ensemble(X_full, y_full)
 
@@ -296,23 +285,23 @@ def train_and_export_meta_model():
     joblib.dump(final_bundle, model_path)
     log.info(f"Production Quant+ML Meta-Model saved to: {model_path}")
 
-    r = permutation_importance(final_bundle["hgb_model"], X_full, y_full, n_repeats=5, random_state=42)
+    r = permutation_importance(final_bundle["lr_model"], X_full, y_full, n_repeats=5, random_state=42)
     feat_imp = sorted(
-        zip(META_ALPHA_FEATURE_COLUMNS, [round(float(x), 4) for x in r.importances_mean]),
+        zip(COMPACT_META_FEATURE_COLUMNS, [round(float(x), 4) for x in r.importances_mean]),
         key=lambda x: x[1],
         reverse=True,
     )
 
     metadata = {
-        "model_type": "Scikit-learn HistGradientBoosting + XGBoost Ensemble" if HAS_XGB else "Scikit-learn HistGradientBoosting",
-        "framework": "Quant Multi-Regime + Marcos López de Prado Meta-Labeling (TP 1.4% / SL 0.9%)",
+        "model_type": "Compact Scikit-learn L2 LogisticRegression + XGBoost Ensemble" if HAS_XGB else "Scikit-learn L2 LogisticRegression",
+        "framework": "VolumeExhaustionFade + Marcos López de Prado Meta-Labeling (TP 1.4% / SL 0.9%)",
         "risk_parameters": {
             "tp_pct": cfg.tp_pct_min,
             "sl_pct": cfg.sl_pct,
-            "breakeven_trigger_pct": cfg.breakeven_trigger_pct,
-            "profit_lock_trigger_pct": cfg.profit_lock_trigger_pct,
+            "loss_cooldown_candles": cfg.loss_cooldown_candles,
+            "max_daily_loss_pct": cfg.max_daily_loss_pct,
         },
-        "features": META_ALPHA_FEATURE_COLUMNS,
+        "features": COMPACT_META_FEATURE_COLUMNS,
         "feature_importances": dict(feat_imp),
         "dataset_summary": {
             "total_candles": total_candles,

@@ -22,6 +22,17 @@ FEATURE_COLUMNS = [
     "side_code",  # 1 for BUY, 0 for SELL
 ]
 
+COMPACT_META_FEATURE_COLUMNS = [
+    "atr_pct",
+    "rsi",
+    "adx",
+    "atr_ratio",
+    "vwap_zscore",
+    "ema_slow_dist_atr",
+    "ret_48_atr",
+    "side_code",
+]
+
 META_ALPHA_FEATURE_COLUMNS = list(ALPHA_FEATURE_COLUMNS) + ["side_code", "regime_code"]
 
 
@@ -32,14 +43,16 @@ class MLMetaFilter:
     the probability of achieving Take Profit (+1.4%) before Stop Loss (-0.9%).
     """
 
-    def __init__(self, model_path: str = "models/meta_model.joblib", default_threshold: float = 0.52):
+    def __init__(self, model_path: str = "models/meta_model.joblib", default_threshold: float = 0.48):
         self.model_path = model_path
         self.default_threshold = default_threshold
         self.model: Any = None
         self.xgb_model: Any = None
         self.hgb_model: Any = None
+        self.lr_model: Any = None
         self.xgb_weight: float = 0.5
-        self.hgb_weight: float = 0.5
+        self.hgb_weight: float = 0.0
+        self.lr_weight: float = 0.5
         self.feature_columns: List[str] = list(FEATURE_COLUMNS)
         self.is_loaded = False
         self._load_model()
@@ -56,13 +69,15 @@ class MLMetaFilter:
             try:
                 import joblib
                 loaded = joblib.load(self.model_path)
-                if isinstance(loaded, dict) and ("xgb_model" in loaded or "hgb_model" in loaded):
+                if isinstance(loaded, dict) and any(k in loaded for k in ("xgb_model", "hgb_model", "lr_model")):
                     self.xgb_model = loaded.get("xgb_model")
                     self.hgb_model = loaded.get("hgb_model")
-                    self.xgb_weight = float(loaded.get("xgb_weight", 0.5))
-                    self.hgb_weight = float(loaded.get("hgb_weight", 0.5))
-                    self.feature_columns = list(loaded.get("feature_columns", META_ALPHA_FEATURE_COLUMNS))
-                    self.model = self.xgb_model or self.hgb_model
+                    self.lr_model = loaded.get("lr_model")
+                    self.xgb_weight = float(loaded.get("xgb_weight", 0.5 if self.xgb_model else 0.0))
+                    self.hgb_weight = float(loaded.get("hgb_weight", 0.5 if self.hgb_model else 0.0))
+                    self.lr_weight = float(loaded.get("lr_weight", 0.5 if self.lr_model else 0.0))
+                    self.feature_columns = list(loaded.get("feature_columns", COMPACT_META_FEATURE_COLUMNS))
+                    self.model = self.xgb_model or self.lr_model or self.hgb_model
                 else:
                     self.model = loaded
                     self.feature_columns = list(FEATURE_COLUMNS)
@@ -116,11 +131,20 @@ class MLMetaFilter:
 
     def _predict_proba_matrix(self, X: np.ndarray) -> np.ndarray:
         """Predicts class-1 probabilities using single estimator or Scikit-learn + XGBoost ensemble."""
-        if self.xgb_model is not None and self.hgb_model is not None:
-            p_xgb = self.xgb_model.predict_proba(X)[:, 1]
-            p_hgb = self.hgb_model.predict_proba(X)[:, 1]
-            w_sum = max(self.xgb_weight + self.hgb_weight, 1e-9)
-            return np.clip((self.xgb_weight * p_xgb + self.hgb_weight * p_hgb) / w_sum, 0.0, 1.0)
+        weighted_sum = np.zeros(len(X), dtype=np.float64)
+        total_w = 0.0
+        if self.xgb_model is not None and self.xgb_weight > 0:
+            weighted_sum += self.xgb_weight * self.xgb_model.predict_proba(X)[:, 1]
+            total_w += self.xgb_weight
+        if self.lr_model is not None and self.lr_weight > 0:
+            weighted_sum += self.lr_weight * self.lr_model.predict_proba(X)[:, 1]
+            total_w += self.lr_weight
+        if self.hgb_model is not None and self.hgb_weight > 0:
+            weighted_sum += self.hgb_weight * self.hgb_model.predict_proba(X)[:, 1]
+            total_w += self.hgb_weight
+
+        if total_w > 0:
+            return np.clip(weighted_sum / total_w, 0.0, 1.0)
         return np.clip(self.model.predict_proba(X)[:, 1], 0.0, 1.0)
 
     def evaluate_trade(

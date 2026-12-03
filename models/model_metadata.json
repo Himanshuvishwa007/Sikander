@@ -1,120 +1,76 @@
 {
-  "model_type": "Scikit-learn HistGradientBoosting + XGBoost Ensemble",
-  "framework": "Quant Multi-Regime + Marcos L\u00f3pez de Prado Meta-Labeling (TP 1.4% / SL 0.9%)",
+  "model_type": "Compact Scikit-learn L2 LogisticRegression + XGBoost Ensemble",
+  "framework": "VolumeExhaustionFade + Marcos L\u00f3pez de Prado Meta-Labeling (TP 1.4% / SL 0.9%)",
   "risk_parameters": {
     "tp_pct": 0.014,
     "sl_pct": 0.009,
-    "breakeven_trigger_pct": 0.011,
-    "profit_lock_trigger_pct": 0.0125
+    "loss_cooldown_candles": 24,
+    "max_daily_loss_pct": 0.12
   },
   "features": [
     "atr_pct",
     "rsi",
-    "rsi_slope_3",
     "adx",
-    "di_diff",
     "atr_ratio",
-    "atr_rank_24h",
-    "range_atr",
-    "body_ratio",
-    "upper_wick",
-    "lower_wick",
-    "volume_ratio",
-    "consec_bars",
-    "ret_1_atr",
-    "ret_3_atr",
-    "ret_12_atr",
-    "ret_48_atr",
-    "ret_96_atr",
-    "ret_288_atr",
     "vwap_zscore",
-    "band_width_pct",
-    "pos_2h",
-    "pos_8h",
-    "pos_24h",
-    "ema_fast_dist_atr",
     "ema_slow_dist_atr",
-    "ema_fast_slope_atr",
-    "ema_slow_slope_atr",
-    "side_code",
-    "regime_code"
+    "ret_48_atr",
+    "side_code"
   ],
   "feature_importances": {
-    "body_ratio": 0.0505,
-    "ret_288_atr": 0.0399,
-    "pos_8h": 0.0388,
-    "atr_rank_24h": 0.0385,
-    "ret_48_atr": 0.0344,
-    "range_atr": 0.028,
-    "upper_wick": 0.0259,
-    "rsi": 0.025,
-    "ret_12_atr": 0.02,
-    "pos_24h": 0.0179,
-    "lower_wick": 0.0154,
-    "adx": 0.0138,
-    "consec_bars": 0.0101,
-    "ema_slow_slope_atr": 0.008,
-    "atr_ratio": 0.0076,
-    "ret_1_atr": 0.0076,
-    "ema_slow_dist_atr": 0.0069,
-    "atr_pct": 0.0062,
-    "vwap_zscore": 0.0062,
-    "ret_96_atr": 0.0041,
-    "ema_fast_slope_atr": 0.0039,
-    "ret_3_atr": 0.0011,
-    "di_diff": 0.0002,
-    "rsi_slope_3": 0.0,
-    "volume_ratio": 0.0,
-    "band_width_pct": 0.0,
-    "pos_2h": 0.0,
-    "ema_fast_dist_atr": 0.0,
-    "side_code": 0.0,
-    "regime_code": 0.0
+    "side_code": 0.0157,
+    "rsi": 0.0053,
+    "adx": 0.0,
+    "vwap_zscore": -0.0005,
+    "atr_pct": -0.0018,
+    "ema_slow_dist_atr": -0.0032,
+    "atr_ratio": -0.0101,
+    "ret_48_atr": -0.0113
   },
   "dataset_summary": {
     "total_candles": 52500,
-    "total_quant_setups": 872,
-    "train_samples": 630,
-    "test_samples": 242,
-    "target_positive_rate": 0.4782
+    "total_quant_setups": 867,
+    "train_samples": 627,
+    "test_samples": 240,
+    "target_positive_rate": 0.4787
   },
   "train_cross_validation_scores": [
     {
       "fold": 1,
-      "accuracy": 0.5414,
+      "accuracy": 0.5256,
       "precision": 0.4828,
-      "recall": 0.6087,
-      "auc": 0.5733
+      "recall": 0.8,
+      "auc": 0.4757
     },
     {
       "fold": 2,
-      "accuracy": 0.5414,
-      "precision": 0.5733,
-      "recall": 0.5181,
-      "auc": 0.5427
+      "accuracy": 0.5513,
+      "precision": 0.5534,
+      "recall": 0.7037,
+      "auc": 0.548
     },
     {
       "fold": 3,
-      "accuracy": 0.5732,
-      "precision": 0.5658,
-      "recall": 0.5584,
-      "auc": 0.5672
+      "accuracy": 0.5064,
+      "precision": 0.5,
+      "recall": 0.5844,
+      "auc": 0.5285
     }
   ],
   "out_of_sample_test_metrics": {
-    "accuracy": 0.4711,
-    "precision": 0.4113,
-    "recall": 0.4811,
-    "roc_auc": 0.4486,
-    "brier_score": 0.2611,
+    "accuracy": 0.4208,
+    "precision": 0.3659,
+    "recall": 0.4245,
+    "roc_auc": 0.4219,
+    "brier_score": 0.2544,
     "confusion_matrix": [
       [
-        63,
-        73
+        56,
+        78
       ],
       [
-        55,
-        51
+        61,
+        45
       ]
     ]
   }

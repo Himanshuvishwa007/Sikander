@@ -38,11 +38,20 @@ class IndependentRiskEngine:
         self.config = config
         self.db = db
         self.max_leverage = int(getattr(config, "max_allowed_leverage", 10))
-        self.max_daily_loss_pct = float(getattr(config, "max_daily_loss_pct", 0.05))
+        self.max_daily_loss_pct = float(getattr(config, "max_daily_loss_pct", 0.12))
         self.max_drawdown_pct = float(getattr(config, "max_drawdown_pct", 0.15))
         self.max_position_notional_usdt = float(getattr(config, "max_position_notional_usdt", 50000.0))
         self.halted: bool = False
+        self.halt_code: str = ""
         self.halt_reason: str = ""
+
+    def reset_daily_halt(self) -> None:
+        """Clears a daily-loss circuit breaker at UTC midnight while preserving sticky max-drawdown halts."""
+        if self.halted and self.halt_code == "DAILY_LOSS_HALT":
+            log.info("[RISK] New UTC day detected — clearing DAILY_LOSS_HALT circuit breaker")
+            self.halted = False
+            self.halt_code = ""
+            self.halt_reason = ""
 
     def pre_trade_check(
         self,
@@ -64,11 +73,13 @@ class IndependentRiskEngine:
 
         if drawdown_pct >= self.max_drawdown_pct:
             self.halted = True
+            self.halt_code = "MAX_DRAWDOWN_HALT"
             self.halt_reason = f"Max drawdown breached ({drawdown_pct*100:.2f}% >= {self.max_drawdown_pct*100:.2f}%)"
             return self._veto(symbol, "MAX_DRAWDOWN_HALT", self.halt_reason)
 
         if daily_pnl_pct <= -self.max_daily_loss_pct:
             self.halted = True
+            self.halt_code = "DAILY_LOSS_HALT"
             self.halt_reason = f"Max daily loss breached ({daily_pnl_pct*100:.2f}% <= -{self.max_daily_loss_pct*100:.2f}%)"
             return self._veto(symbol, "DAILY_LOSS_HALT", self.halt_reason)
 

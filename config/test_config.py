@@ -24,17 +24,19 @@ class TestConfig(BaseConfig):
 
         cfg.tp_pct_min = float(os.getenv("TP_PCT", "0.014"))
         cfg.sl_pct = float(os.getenv("SL_PCT", "0.009"))
+        cfg.cooldown_candles = int(os.getenv("COOLDOWN_CANDLES", "1"))
+        cfg.loss_cooldown_candles = int(os.getenv("LOSS_COOLDOWN_CANDLES", "24"))
         cfg.breakeven_trigger_pct = float(os.getenv("BREAKEVEN_TRIGGER_PCT", "0.011"))
         cfg.breakeven_buffer_pct = float(os.getenv("BREAKEVEN_BUFFER_PCT", "0.0012"))
         cfg.profit_lock_trigger_pct = float(os.getenv("PROFIT_LOCK_TRIGGER_PCT", "0.0125"))
         cfg.profit_lock_target_pct = float(os.getenv("PROFIT_LOCK_TARGET_PCT", "0.006"))
         cfg.max_allowed_leverage = int(os.getenv("MAX_ALLOWED_LEVERAGE", "10"))
-        cfg.max_daily_loss_pct = float(os.getenv("MAX_DAILY_LOSS_PCT", "0.05"))
+        cfg.max_daily_loss_pct = float(os.getenv("MAX_DAILY_LOSS_PCT", "0.12"))
         cfg.max_drawdown_pct = float(os.getenv("MAX_DRAWDOWN_PCT", "0.15"))
 
         cfg.use_ml_filter = os.getenv("USE_ML_FILTER", "true").lower() in ("true", "1", "yes")
         cfg.ml_model_path = os.getenv("ML_MODEL_PATH", "models/meta_model.joblib")
-        cfg.ml_confidence_threshold = float(os.getenv("ML_CONFIDENCE_THRESHOLD", "0.52"))
+        cfg.ml_confidence_threshold = float(os.getenv("ML_CONFIDENCE_THRESHOLD", "0.48"))
         cfg.ml_edge_margin = float(os.getenv("ML_EDGE_MARGIN", "0.03"))
         cfg.min_atr_pct = float(os.getenv("MIN_ATR_PCT", "0.0008"))
 

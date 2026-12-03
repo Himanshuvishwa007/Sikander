@@ -372,22 +372,14 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
         low: Optional[float] = None,
         volume: Optional[float] = None,
     ) -> Optional[str]:
-        """Runs quantitative setup rules without ML filtering."""
+        """Runs validated quantitative exhaustion setup rules without ML filtering."""
         regime = self.detect_regime(indicators)
         self.last_active_regime = regime
 
-        # Primary high-edge setup: Volume & Donchian Exhaustion Fade
         sig_exh = self.exhaustion_strategy.evaluate_signal(close, indicators, open_price, high, low, volume)
         if sig_exh:
             self.last_setup_name = "VOLUME_EXHAUSTION_FADE"
             return sig_exh
-
-        # Secondary setup in ranging/low-ADX regimes: VWAP Z-Score Mean Reversion
-        if regime == MarketRegime.RANGING:
-            sig_mr = self.mean_reversion_strategy.evaluate_signal(close, indicators, open_price, high, low, volume)
-            if sig_mr:
-                self.last_setup_name = "VWAP_Z_MEAN_REVERSION"
-                return sig_mr
 
         self.last_setup_name = "NONE"
         return None

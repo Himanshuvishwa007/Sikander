@@ -169,7 +169,7 @@ class SikanderEngine:
 
                             self.cancel_all_algo_orders()
                             if closed_qty > 0 and closed_entry > 0:
-                                self.post_trade.reconcile_closed_position(
+                                summary = self.post_trade.reconcile_closed_position(
                                     side=closed_side,
                                     entry_price=closed_entry,
                                     exit_price=exit_p,
@@ -178,6 +178,10 @@ class SikanderEngine:
                                     leverage=int(getattr(self.config, "leverage", 3)),
                                     duration_candles=max(1, bars_held),
                                 )
+                                if summary.net_pnl < 0:
+                                    loss_cool = int(getattr(self.config, "loss_cooldown_candles", 24))
+                                    self.cooldown = max(self.cooldown, loss_cool)
+                                    log.info(f"[{self.symbol}] Loss exit detected — enforcing {self.cooldown}-candle post-SL cooldown")
                             self.in_trade = False
                             self.entry_price = None
                             self.current_sl = None
@@ -329,6 +333,8 @@ class SikanderEngine:
 
             balance = self.exchange.get_balance()
             self.pms.sync_balance(balance)
+            if self.pms.check_daily_reset():
+                self.risk_engine.reset_daily_halt()
 
             allocation = self.pms.compute_target_allocation(
                 balance=balance,
@@ -459,6 +465,9 @@ class SikanderEngine:
         timestamp: Optional[int] = None,
     ) -> None:
         """Handles a newly closed candle through MarketData -> AlphaEngine -> Risk/PMS/OMS/EMS."""
+        if self.pms.check_daily_reset():
+            self.risk_engine.reset_daily_halt()
+
         vals = self.market_data.ingest_candle(
             open_p=open_p,
             high=high,

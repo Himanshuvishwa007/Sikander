@@ -35,7 +35,7 @@ class TestInstitutionalArchitecture(unittest.TestCase):
         veto = self.risk.pre_trade_check(
             symbol="ETHUSDT", side="BUY", quantity=0.5, price=2000.0,
             balance=500.0, min_notional=5.0, in_trade=False, cooldown=0,
-            exchange_position=0.0, drawdown_pct=0.06, daily_pnl_pct=-0.06
+            exchange_position=0.0, drawdown_pct=0.06, daily_pnl_pct=-0.13
         )
         self.assertFalse(veto.approved)
         self.assertEqual(veto.code, "DAILY_LOSS_HALT")
@@ -120,6 +120,35 @@ class TestInstitutionalArchitecture(unittest.TestCase):
         self.assertFalse(engine.risk_engine.halted)
         self.assertAlmostEqual(engine.pms.current_drawdown_pct, 0.0)
         self.assertTrue(engine.in_trade)
+
+    def test_daily_loss_halt_resets_on_utc_rollover_and_loss_cooldown(self):
+        from datetime import datetime, timezone, timedelta
+
+        # Trigger DAILY_LOSS_HALT (-13% <= -12%)
+        veto = self.risk.pre_trade_check(
+            symbol="ETHUSDT", side="BUY", quantity=0.5, price=2000.0,
+            balance=500.0, min_notional=5.0, in_trade=False, cooldown=0,
+            exchange_position=0.0, drawdown_pct=0.05, daily_pnl_pct=-0.13
+        )
+        self.assertFalse(veto.approved)
+        self.assertEqual(veto.code, "DAILY_LOSS_HALT")
+        self.assertTrue(self.risk.halted)
+
+        # Roll UTC day forward -> PMS resets daily baseline and Risk resets DAILY_LOSS_HALT
+        tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+        self.assertTrue(self.pms.check_daily_reset(now_utc=tomorrow))
+        self.risk.reset_daily_halt()
+        self.assertFalse(self.risk.halted)
+
+        # MAX_DRAWDOWN_HALT must remain sticky even after UTC rollover
+        self.risk.pre_trade_check(
+            symbol="ETHUSDT", side="BUY", quantity=0.5, price=2000.0,
+            balance=500.0, min_notional=5.0, in_trade=False, cooldown=0,
+            exchange_position=0.0, drawdown_pct=0.20, daily_pnl_pct=-0.02
+        )
+        self.assertEqual(self.risk.halt_code, "MAX_DRAWDOWN_HALT")
+        self.risk.reset_daily_halt()
+        self.assertTrue(self.risk.halted)
 
 
 if __name__ == "__main__":

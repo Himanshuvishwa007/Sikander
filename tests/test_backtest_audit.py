@@ -22,9 +22,9 @@ class TestBacktestAudit(unittest.TestCase):
         cfg = BaseConfig()
         cfg.tp_pct_min = 0.014
         cfg.sl_pct = 0.009
-        cfg.ml_confidence_threshold = 0.52
+        cfg.ml_confidence_threshold = 0.48
         oos_start = int(len(candles) * 0.70)
-        oos_filter = MLMetaFilter(model_path=self.oos_model_path, default_threshold=0.52)
+        oos_filter = MLMetaFilter(model_path=self.oos_model_path, default_threshold=0.48)
 
         res_quant = run_simulation(candles, cfg, use_ml=False, fee_rt=0.0008, eval_start_idx=oos_start)
         res_hybrid = run_simulation(candles, cfg, use_ml=True, ml_filter=oos_filter, fee_rt=0.0008, eval_start_idx=oos_start)

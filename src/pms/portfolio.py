@@ -5,6 +5,7 @@ and ML conviction-weighted position sizing.
 """
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN
 from typing import Optional, Any
 
@@ -31,9 +32,20 @@ class PortfolioManager:
         self.current_balance = float(initial_balance)
         self.peak_equity = float(initial_balance)
         self.daily_start_balance = float(initial_balance)
+        self.daily_anchor_date = datetime.now(timezone.utc).date()
         self.realized_pnl = 0.0
         self.total_trades = 0
         self.winning_trades = 0
+
+    def check_daily_reset(self, now_utc: Optional[datetime] = None) -> bool:
+        """Resets daily PnL baseline at UTC midnight and returns True if rolled over."""
+        current_date = (now_utc or datetime.now(timezone.utc)).date()
+        if current_date > self.daily_anchor_date:
+            self.daily_anchor_date = current_date
+            if self.current_balance > 0:
+                self.daily_start_balance = self.current_balance
+            return True
+        return False
 
     def sync_balance(self, exchange_balance: float) -> None:
         """Updates portfolio balance from exchange wallet query."""

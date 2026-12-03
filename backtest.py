@@ -99,7 +99,7 @@ def run_simulation(
     cooldown = 0
     bars_held = 0
     trades = []
-    th = float(getattr(config, "ml_confidence_threshold", 0.52))
+    th = float(getattr(config, "ml_confidence_threshold", 0.48))
     min_atr_pct = float(getattr(config, "min_atr_pct", 0.0008))
 
     for i in range(eval_start_idx, n):
@@ -151,7 +151,8 @@ def run_simulation(
                     "exit_reason": exit_reason,
                 })
                 in_trade = False
-                cooldown = config.cooldown_candles
+                loss_cool = int(getattr(config, "loss_cooldown_candles", 24))
+                cooldown = loss_cool if net_pct < 0 else config.cooldown_candles
                 continue
 
         if cooldown > 0:
@@ -203,8 +204,8 @@ def main():
     parser = argparse.ArgumentParser(description="Sikander Quant + ML Backtest Auditor (TP 1.4% / SL 0.9%)")
     parser.add_argument("--dataset", type=str, default="data/ethusdt_5m_6months.json",
                         help="Path to candle dataset JSON")
-    parser.add_argument("--threshold", type=float, default=0.52,
-                        help="ML Meta-Filter confidence threshold (default: 0.52)")
+    parser.add_argument("--threshold", type=float, default=0.48,
+                        help="ML Meta-Filter confidence threshold (default: 0.48)")
     parser.add_argument("--fee", type=float, default=0.0008,
                         help="Round-trip trading fee fraction (default: 0.0008 = 0.08%%)")
     parser.add_argument("--oos", action="store_true",

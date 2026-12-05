@@ -150,6 +150,52 @@ class TestInstitutionalArchitecture(unittest.TestCase):
         self.risk.reset_daily_halt()
         self.assertTrue(self.risk.halted)
 
+    def test_regime_shift_exit_closes_underwater_trend_trade_on_flip(self):
+        from src.engine import SikanderEngine
+        from src.ml_filter import MLMetaFilter
+        from src.indicators import IndicatorValues
+
+        self.mock_ex.get_symbol_filters.return_value = {"step": 0.001, "tick": 0.01, "min_notional": 5.0}
+        self.mock_ex.create_market_order.return_value = {"orderId": "close-1"}
+        engine = SikanderEngine(
+            symbol="ETHUSDT",
+            config=self.cfg,
+            exchange=self.mock_ex,
+            ml_filter=MLMetaFilter(model_path="models/non_existent.joblib"),
+            db=self.db,
+        )
+        engine.in_trade = True
+        engine.current_side = "SELL"
+        engine.current_setup = "TREND_BEAR_RALLY"
+        engine.entry_price = 2000.0
+        engine.current_qty = 0.5
+        engine.current_sl = 2018.0
+        engine.bars_in_trade = 18
+
+        flipped_bull_vals = IndicatorValues(
+            vwap=2002.0, vwap_std=5.0, upper_band=2010.0, lower_band=1994.0,
+            rsi=60.0, adx=28.0, atr=4.0, ema=1995.0, ema_fast=2004.0,
+            ema_macro=1990.0, ema_slope=1.5,
+            alpha_features={
+                "atr_pct": 0.002, "rsi": 60.0, "rsi_slope_3": 2.0, "adx": 28.0,
+                "di_diff": 14.0, "atr_ratio": 1.1, "atr_rank_24h": 0.5, "range_atr": 1.0,
+                "body_ratio": 0.4, "upper_wick": 0.1, "lower_wick": 0.1, "volume_ratio": 1.2,
+                "consec_bars": 2.0, "ret_1_atr": 0.5, "ret_3_atr": 1.0, "ret_12_atr": 2.0,
+                "ret_48_atr": 2.5, "ret_96_atr": 2.0, "ret_288_atr": 1.5, "vwap_zscore": 1.0,
+                "band_width_pct": 0.01, "pos_2h": 0.8, "pos_8h": 0.7, "pos_24h": 0.6,
+                "ema_fast_dist_atr": 0.6, "ema_slow_dist_atr": 1.2,
+                "ema_fast_slope_atr": 0.4, "ema_slow_slope_atr": 0.45,
+            },
+        )
+        reason = engine.alpha_engine.check_regime_exit(
+            side="SELL", setup_name="TREND_BEAR_RALLY", indicators=flipped_bull_vals,
+            bars_held=18, entry_price=2000.0, current_price=2006.0,
+        )
+        self.assertIsNotNone(reason)
+        engine.exit_position_on_regime_shift(close_price=2006.0, reason=reason)
+        self.assertFalse(engine.in_trade)
+        self.assertEqual(engine.cooldown, self.cfg.loss_cooldown_candles)
+
 
 if __name__ == "__main__":
     unittest.main()

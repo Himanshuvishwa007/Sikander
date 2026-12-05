@@ -22,19 +22,19 @@ An institutional-grade algorithmic futures trading system for **Binance USDT-M P
 
 ---
 
-## 2. Quant + ML Meta-Labeling & Risk Parameters
+## 2. Multi-Dimensional Quant Alpha, Regime-Shift Exit & Risk Parameters
 
-- **Quantitative Setups (`AdaptiveMultiRegimeStrategy`)**:
-  - `RANGING (ADX < 20)` -> `MeanReversionStrategy`
-  - `BREAKOUT (20 <= ADX < 30)` -> `VwapBreakoutStrategy`
-  - `TRENDING (ADX >= 30)` -> `TrendPullbackStrategy`
-- **ML Meta-Filter (`MLMetaFilter`)**:
-  - Ensemble of **Scikit-learn `HistGradientBoostingClassifier`** + **XGBoost `XGBClassifier`** trained via Marcos López de Prado Meta-Labeling on 30 stationary multi-timeframe & regime features.
-  - Evaluates `P(TP +1.4% hit before SL -0.9% net of 0.08% Binance fees)` on each Quant setup.
+- **Multi-Dimensional Market-Behavior Setups (`AdaptiveMultiRegimeStrategy`)**:
+  - **Dimension 1 — Macro Trend Rally/Dip (`TrendRallyPullbackStrategy`)**: Shorts `2h` rallies (`TREND_BEAR_RALLY`) during sustained downtrends (`ret_96_atr < -1.5`, `ema_slow_slope < -0.3`) and buys `2h` dips (`TREND_BULL_DIP`) during sustained uptrends.
+  - **Dimension 2 — Volume Exhaustion Capitulation (`VolumeExhaustionStrategy`)**: Fades overextended liquidity spikes (`volume_ratio > 1.5`, `range_atr > 1.15`, `pos_8h < 0.14 / > 0.86`, `rsi < 38 / > 62`).
+  - **Behavior-Change Exit (`evaluate_regime_exit`)**: Automatically closes underwater trend trades after `16+` bars if macro slope and directional index reverse against the trade (`REGIME_SHIFT_EXIT`).
+- **ML Meta-Filter (`MLMetaFilter`, Optional)**:
+  - Toggleable via `USE_ML_FILTER=true|false` (`false` by default because multi-dimensional Quant-Only outperformed Quant+ML on unseen 30% OOS backtests).
 - **Independent Risk Management (`IndependentRiskEngine`)**:
   - Hard Take Profit: **`+1.4%`** | Hard Stop Loss: **`-0.9%`** (`1.56:1 R:R`)
-  - 2-Stage Trailing Protection: Break-Even @ **`+1.1%`** (`+0.12%` fee lock) -> Profit Lock @ **`+1.25%`** (`+0.60%` lock)
-  - Hard Pre-Trade Vetoes: Max Drawdown Halt (`15%`), Daily Loss Halt (`5%`), Leverage Cap (`10x`), Min/Max Notional & Cooldown checks.
+  - Trailing Stop: Disabled by default (`ENABLE_TRAILING_STOP=false`) so `+1.4%` TP winners are not choked prematurely (optional 2-stage break-even/profit-lock available via config).
+  - Post-Loss Cooldown: **`12` candles (1h)** after a losing trade, `1` candle after wins.
+  - Hard Pre-Trade Vetoes: Max Drawdown Halt (`15%`, sticky), Daily Loss Halt (`12%`, auto-resets at UTC midnight), Leverage Cap (`10x`), Min/Max Notional checks.
 
 ---
 

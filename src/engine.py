@@ -125,6 +125,7 @@ class SikanderEngine:
         self.current_sl: Optional[float] = None
         self.current_qty: Optional[float] = None
         self.current_side: Optional[str] = None
+        self.current_setup: str = "NONE"
         self.breakeven_locked: bool = False
         self.bars_in_trade: int = 0
 
@@ -194,7 +195,7 @@ class SikanderEngine:
                             self.post_trade.record_startup_sync(amt)
                             if not self.sl_algo_id and not self.tp_algo_id:
                                 self.protect_existing_position(amt)
-                        elif self.in_trade and amt != 0.0 and self.entry_price and self.current_sl:
+                        elif self.in_trade and amt != 0.0 and self.entry_price and self.current_sl and getattr(self.config, "enable_trailing_stop", False):
                             current_p = self.exchange.get_price(self.symbol)
                             if current_p and current_p > 0:
                                 pos_side = "BUY" if amt > 0 else "SELL"
@@ -316,6 +317,7 @@ class SikanderEngine:
         price: float,
         vwap_target: Optional[float] = None,
         ml_confidence: float = 0.55,
+        quant_setup: str = "NONE",
     ) -> None:
         """
         Full Institutional Execution Pipeline:
@@ -433,6 +435,7 @@ class SikanderEngine:
                 self.current_sl = targets.stop_loss
                 self.current_qty = qty
                 self.current_side = side
+                self.current_setup = quant_setup
                 self.breakeven_locked = False
                 self.bars_in_trade = 0
 
@@ -442,6 +445,47 @@ class SikanderEngine:
             except Exception as e:
                 log.error(f"[{self.symbol}] TRADE ERROR: {e}")
                 self.cancel_all_algo_orders()
+
+    def exit_position_on_regime_shift(self, close_price: float, reason: str) -> None:
+        """Closes an active position when market behavior flips against the trade thesis."""
+        with self._trade_lock:
+            if not self.in_trade or not self.current_side or not self.current_qty or not self.entry_price:
+                return
+            close_side = "SELL" if self.current_side == "BUY" else "BUY"
+            qty = self.current_qty
+            try:
+                log.info(f"[{self.symbol}] [REGIME_EXIT] Closing {self.current_side} @ {close_price:.2f} | {reason}")
+                self.ems.submit_market_entry(
+                    symbol=self.symbol,
+                    side=close_side,
+                    qty=qty,
+                    ref_price=close_price,
+                )
+                self.cancel_all_algo_orders()
+                summary = self.post_trade.reconcile_closed_position(
+                    side=self.current_side,
+                    entry_price=self.entry_price,
+                    exit_price=close_price,
+                    quantity=qty,
+                    exit_reason=f"REGIME_SHIFT_EXIT:{reason}",
+                    leverage=int(getattr(self.config, "leverage", 3)),
+                    duration_candles=max(1, self.bars_in_trade),
+                )
+                self.in_trade = False
+                self.entry_price = None
+                self.current_sl = None
+                self.current_qty = None
+                self.current_side = None
+                self.current_setup = "NONE"
+                self.breakeven_locked = False
+                self.bars_in_trade = 0
+                if summary.net_pnl < 0:
+                    loss_cool = int(getattr(self.config, "loss_cooldown_candles", 12))
+                    self.cooldown = max(self.cooldown, loss_cool)
+                else:
+                    self.cooldown = int(getattr(self.config, "cooldown_candles", 1))
+            except Exception as e:
+                log.error(f"[{self.symbol}] REGIME_EXIT failed: {e}")
 
     def process_candle(
         self,
@@ -498,6 +542,19 @@ class SikanderEngine:
             f"RSI={rsi_str} | ADX={adx_str} | IN_TRADE={self.in_trade}"
         )
 
+        if self.in_trade and self.current_side and self.entry_price:
+            regime_exit_reason = self.alpha_engine.check_regime_exit(
+                side=self.current_side,
+                setup_name=self.current_setup,
+                indicators=vals,
+                bars_held=self.bars_in_trade,
+                entry_price=self.entry_price,
+                current_price=close,
+            )
+            if regime_exit_reason:
+                self.exit_position_on_regime_shift(close_price=close, reason=regime_exit_reason)
+                return
+
         if alpha_sig.signal:
             log.info(
                 f"[{self.symbol}] *** TRIGGER {alpha_sig.signal} | Setup={alpha_sig.quant_setup} | "
@@ -508,6 +565,7 @@ class SikanderEngine:
                 price=close,
                 vwap_target=vals.vwap,
                 ml_confidence=alpha_sig.confidence,
+                quant_setup=alpha_sig.quant_setup,
             )
 
         with self._trade_lock:

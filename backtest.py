@@ -1,8 +1,9 @@
 """
-Sikander Institutional Quant + ML Comparative Backtester & Performance Auditor.
+Sikander Institutional Quant Backtester & Performance Auditor.
 Simulates historical Binance 5m candles WITH realistic Binance Futures taker fees (0.08% round-trip),
-Independent Risk Management (TP +1.4% / SL -0.9% + 2-stage trailing stops + drawdown circuit breakers),
-and audits Quant-Only Baseline vs Quant + ML Meta-Labeling (Scikit-learn / XGBoost).
+Independent Risk Management (TP +1.4% / SL -0.9% + 2-stage trailing stops + 1h post-loss cooldown),
+multi-dimensional behavioral setups (TrendRallyPullback + VolumeExhaustionFade),
+behavior-change Regime-Shift Exit, and optional ML Meta-Filter comparison.
 """
 
 import sys
@@ -25,7 +26,7 @@ from src.research.quant_research import compute_quant_metrics
 def run_simulation(
     candles: List[List[Any]],
     config: BaseConfig,
-    use_ml: bool = True,
+    use_ml: Optional[bool] = None,
     ml_filter: Optional[MLMetaFilter] = None,
     fee_rt: float = 0.0008,
     eval_start_idx: int = 300,
@@ -33,12 +34,17 @@ def run_simulation(
     strategy_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Executes a realistic candle-by-candle simulation with Quant candidate setups,
-    ML Meta-Filter gating, Risk Engine TP 1.4% / SL 0.9% + 2-stage trailing stops,
-    and Binance round-trip fee deduction.
+    Executes a realistic candle-by-candle simulation with 100% live parity:
+      - Multi-dimensional Quant setups (TrendRallyPullback + VolumeExhaustionFade)
+      - Optional ML Meta-Filter gating
+      - Risk Engine TP +1.4% / SL -0.9% + 2-stage trailing protection
+      - Behavior-change Regime-Shift Exit on trend trades
+      - Post-loss cooldown (loss_cooldown_candles) and Binance 0.08% round-trip fees
     """
     if strategy_type == "legacy":
         use_ml = False
+    if use_ml is None:
+        use_ml = bool(getattr(config, "use_ml_filter", False))
 
     tracker = IndicatorTracker(
         vwap_period=config.vwap_period,
@@ -83,7 +89,6 @@ def run_simulation(
                         batch_indices.append(i)
                         batch_vectors.append(vec[0])
 
-    # Vectorized ML batch scoring for Quant candidates
     ml_probs: Dict[int, float] = {}
     if use_ml and batch_vectors and active_filter is not None and active_filter.is_loaded:
         X_batch = np.array(batch_vectors, dtype=np.float32)
@@ -93,6 +98,7 @@ def run_simulation(
 
     in_trade = False
     side = None
+    setup_active = "NONE"
     entry_price = 0.0
     tp_target = 0.0
     sl_target = 0.0
@@ -109,13 +115,14 @@ def run_simulation(
 
         if in_trade:
             bars_held += 1
-            best_price = high if side == "BUY" else low
-            new_sl = risk_engine.check_trailing_stop(side, entry_price, best_price, sl_target, 0.01)
-            if new_sl is not None:
-                if side == "BUY" and new_sl > sl_target:
-                    sl_target = new_sl
-                elif side == "SELL" and new_sl < sl_target:
-                    sl_target = new_sl
+            if getattr(config, "enable_trailing_stop", False):
+                best_price = high if side == "BUY" else low
+                new_sl = risk_engine.check_trailing_stop(side, entry_price, best_price, sl_target, 0.01)
+                if new_sl is not None:
+                    if side == "BUY" and new_sl > sl_target:
+                        sl_target = new_sl
+                    elif side == "SELL" and new_sl < sl_target:
+                        sl_target = new_sl
 
             exit_p = None
             exit_reason = None
@@ -134,6 +141,19 @@ def run_simulation(
                     exit_p = tp_target
                     exit_reason = "TAKE_PROFIT"
 
+            if exit_p is None and vals is not None:
+                reg_exit = strat.evaluate_regime_exit(
+                    side=side,
+                    setup_name=setup_active,
+                    indicators=vals,
+                    bars_held=bars_held,
+                    entry_price=entry_price,
+                    current_price=close,
+                )
+                if reg_exit:
+                    exit_p = close
+                    exit_reason = "REGIME_SHIFT_EXIT"
+
             if exit_p is None and max_hold_bars > 0 and bars_held >= max_hold_bars:
                 exit_p = close
                 exit_reason = "HORIZON_EXIT"
@@ -143,6 +163,7 @@ def run_simulation(
                 net_pct = (gross_pct - fee_rt) * 100.0
                 trades.append({
                     "side": side,
+                    "setup": setup_active,
                     "entry_price": entry_price,
                     "exit_price": exit_p,
                     "gross_pct": gross_pct * 100.0,
@@ -151,7 +172,7 @@ def run_simulation(
                     "exit_reason": exit_reason,
                 })
                 in_trade = False
-                loss_cool = int(getattr(config, "loss_cooldown_candles", 24))
+                loss_cool = int(getattr(config, "loss_cooldown_candles", 12))
                 cooldown = loss_cool if net_pct < 0 else config.cooldown_candles
                 continue
 
@@ -163,7 +184,6 @@ def run_simulation(
         if not cand:
             continue
 
-        # Minimum volatility floor to ensure edge covers Binance fees
         if vals and vals.atr and close > 0 and (vals.atr / close) < min_atr_pct:
             continue
 
@@ -175,6 +195,7 @@ def run_simulation(
 
         in_trade = True
         side = raw_sig
+        setup_active = setup_name
         entry_price = close
         bars_held = 0
         targets = risk_engine.calculate_targets(side, entry_price, 0.01)
@@ -201,7 +222,7 @@ def run_simulation(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Sikander Quant + ML Backtest Auditor (TP 1.4% / SL 0.9%)")
+    parser = argparse.ArgumentParser(description="Sikander Multi-Dimensional Quant Backtest Auditor (TP 1.4%% / SL 0.9%%)")
     parser.add_argument("--dataset", type=str, default="data/ethusdt_5m_6months.json",
                         help="Path to candle dataset JSON")
     parser.add_argument("--threshold", type=float, default=0.48,
@@ -237,28 +258,28 @@ def main():
     ml_filter = MLMetaFilter(model_path=model_path, default_threshold=args.threshold)
 
     print("=" * 88)
-    print(f" SIKANDER QUANT + ML BACKTEST | {period_label} | TP=+1.4% / SL=-0.9% | Fee={args.fee*100:.2f}%")
+    print(f" SIKANDER MULTI-DIMENSIONAL BACKTEST | {period_label} | TP=+1.4% / SL=-0.9% | Fee={args.fee*100:.2f}%")
     print("=" * 88)
 
     res_quant = run_simulation(candles, cfg, use_ml=False, fee_rt=args.fee, eval_start_idx=eval_start)
     res_hybrid = run_simulation(candles, cfg, use_ml=True, ml_filter=ml_filter, fee_rt=args.fee, eval_start_idx=eval_start)
 
-    alpha_boost = res_hybrid["net_return"] - res_quant["net_return"]
+    alpha_boost = res_quant["net_return"] - res_hybrid["net_return"]
 
-    print(f"{'Metric':<35} | {'Quant Rules Baseline':<22} | {'Quant + ML Hybrid':<22}")
+    print(f"{'Metric':<35} | {'Multi-Dim Quant (Active)':<24} | {'Quant + ML Filter':<22}")
     print("-" * 88)
-    print(f"{'Total Trades Executed':<35} | {res_quant['trades_count']:<22} | {res_hybrid['trades_count']:<22}")
-    print(f"{'Profitable Exits':<35} | {res_quant['wins_count']:<22} | {res_hybrid['wins_count']:<22}")
-    print(f"{'Break-Even Exits (Protected)':<35} | {res_quant['breakevens_count']:<22} | {res_hybrid['breakevens_count']:<22}")
-    print(f"{'Losing Exits':<35} | {res_quant['losses_count']:<22} | {res_hybrid['losses_count']:<22}")
-    print(f"{'Capital-Preserved Rate (Win+BE)':<35} | {res_quant['non_loss_rate']:<21.1f}% | {res_hybrid['non_loss_rate']:<21.1f}%")
-    print(f"{'Profit Factor':<35} | {res_quant['profit_factor']:<22.2f} | {res_hybrid['profit_factor']:<22.2f}")
-    print(f"{'Gross Return (Before Fees)':<35} | {res_quant['gross_return']:<+21.2f}% | {res_hybrid['gross_return']:<+21.2f}%")
-    print(f"{'Binance Fees Paid':<35} | -{res_quant['fees_paid']:<20.2f}% | -{res_hybrid['fees_paid']:<20.2f}%")
-    print(f"{'Net Strategy Return (After Fees)':<35} | {res_quant['net_return']:<+21.2f}% | {res_hybrid['net_return']:<+21.2f}%")
-    print(f"{'Max Drawdown':<35} | {res_quant['max_drawdown']:<21.2f}% | {res_hybrid['max_drawdown']:<21.2f}%")
+    print(f"{'Total Trades Executed':<35} | {res_quant['trades_count']:<24} | {res_hybrid['trades_count']:<22}")
+    print(f"{'Profitable Exits':<35} | {res_quant['wins_count']:<24} | {res_hybrid['wins_count']:<22}")
+    print(f"{'Break-Even Exits (Protected)':<35} | {res_quant['breakevens_count']:<24} | {res_hybrid['breakevens_count']:<22}")
+    print(f"{'Losing Exits':<35} | {res_quant['losses_count']:<24} | {res_hybrid['losses_count']:<22}")
+    print(f"{'Capital-Preserved Rate (Win+BE)':<35} | {res_quant['non_loss_rate']:<23.1f}% | {res_hybrid['non_loss_rate']:<21.1f}%")
+    print(f"{'Profit Factor':<35} | {res_quant['profit_factor']:<24.2f} | {res_hybrid['profit_factor']:<22.2f}")
+    print(f"{'Gross Return (Before Fees)':<35} | {res_quant['gross_return']:<+23.2f}% | {res_hybrid['gross_return']:<+21.2f}%")
+    print(f"{'Binance Fees Paid':<35} | -{res_quant['fees_paid']:<22.2f}% | -{res_hybrid['fees_paid']:<20.2f}%")
+    print(f"{'Net Strategy Return (After Fees)':<35} | {res_quant['net_return']:<+23.2f}% | {res_hybrid['net_return']:<+21.2f}%")
+    print(f"{'Max Drawdown':<35} | {res_quant['max_drawdown']:<23.2f}% | {res_hybrid['max_drawdown']:<21.2f}%")
     print("-" * 88)
-    print(f"** ML Meta-Filter Net Improvement: {alpha_boost:+.2f}% **")
+    print(f"** Multi-Dim Quant Advantage over ML-Filtered: {alpha_boost:+.2f}% **")
     print("=" * 88)
 
 

@@ -287,8 +287,8 @@ class TrendPullbackStrategy(BaseStrategy):
 
 class VolumeExhaustionStrategy(BaseStrategy):
     """
-    Quant Setup: Volume & Range Exhaustion Fade.
-    Fades overextended 5m liquidity spikes at 8h Donchian extremes (pos_8h < 0.10 / > 0.90)
+    Quant Dimension 2: Volume & Range Exhaustion Fade.
+    Fades overextended 5m liquidity spikes at 8h Donchian extremes (pos_8h < 0.14 / > 0.86)
     with RSI exhaustion and minimum ATR fee-coverage floor.
     """
 
@@ -296,13 +296,59 @@ class VolumeExhaustionStrategy(BaseStrategy):
         if not indicators.is_alpha_ready:
             return None
         f = indicators.to_alpha_feature_dict()
-        if f.get("atr_pct", 0.0) < 0.0012:
+        if f.get("atr_pct", 0.0) < 0.0010:
             return None
-        if f.get("volume_ratio", 0.0) > 1.8 and f.get("range_atr", 0.0) > 1.3:
-            if f.get("pos_8h", 0.5) < 0.10 and f.get("rsi", 50.0) < 35.0:
+        if f.get("volume_ratio", 0.0) > 1.5 and f.get("range_atr", 0.0) > 1.15:
+            if f.get("pos_8h", 0.5) < 0.14 and f.get("rsi", 50.0) < 38.0:
                 return "BUY"
-            if f.get("pos_8h", 0.5) > 0.90 and f.get("rsi", 50.0) > 65.0:
+            if f.get("pos_8h", 0.5) > 0.86 and f.get("rsi", 50.0) > 62.0:
                 return "SELL"
+        return None
+
+
+class TrendRallyPullbackStrategy(BaseStrategy):
+    """
+    Quant Dimension 1: Macro Trend Rally/Dip Pullback.
+    Captures sustained downtrends by shorting 2h bounces (TREND_BEAR_RALLY)
+    and sustained uptrends by buying 2h dips (TREND_BULL_DIP).
+    """
+
+    def __init__(self, config: Any):
+        super().__init__(config)
+        self.last_sub_setup: str = "NONE"
+
+    def evaluate_signal(self, close: float, indicators: IndicatorValues, open_price: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None, volume: Optional[float] = None) -> Optional[str]:
+        if not indicators.is_alpha_ready:
+            self.last_sub_setup = "NONE"
+            return None
+        f = indicators.to_alpha_feature_dict()
+        if f.get("atr_pct", 0.0) < 0.0009:
+            self.last_sub_setup = "NONE"
+            return None
+
+        if (
+            f.get("ret_96_atr", 0.0) < -1.5
+            and f.get("ema_slow_slope_atr", 0.0) < -0.3
+            and f.get("pos_2h", 0.5) > 0.78
+            and f.get("ema_fast_dist_atr", 0.0) > 0.3
+            and f.get("rsi", 50.0) > 52.0
+            and f.get("body_ratio", 0.0) < -0.15
+        ):
+            self.last_sub_setup = "TREND_BEAR_RALLY"
+            return "SELL"
+
+        if (
+            f.get("ret_96_atr", 0.0) > 1.5
+            and f.get("ema_slow_slope_atr", 0.0) > 0.3
+            and f.get("pos_2h", 0.5) < 0.22
+            and f.get("ema_fast_dist_atr", 0.0) < -0.3
+            and f.get("rsi", 50.0) < 48.0
+            and f.get("body_ratio", 0.0) > 0.15
+        ):
+            self.last_sub_setup = "TREND_BULL_DIP"
+            return "BUY"
+
+        self.last_sub_setup = "NONE"
         return None
 
 
@@ -340,6 +386,7 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
         self.breakout_strategy = VwapBreakoutStrategy(config)
         self.mean_reversion_strategy = VwapZMeanReversionStrategy(config)
         self.exhaustion_strategy = VolumeExhaustionStrategy(config)
+        self.trend_pullback_strategy = TrendRallyPullbackStrategy(config)
         self.trend_strategy = TrendPullbackStrategy(config)
         self.ml_filter = ml_filter
         self.last_active_regime: Optional[MarketRegime] = None
@@ -372,9 +419,18 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
         low: Optional[float] = None,
         volume: Optional[float] = None,
     ) -> Optional[str]:
-        """Runs validated quantitative exhaustion setup rules without ML filtering."""
+        """
+        Evaluates multi-dimensional market behavior setups:
+          1. TrendRallyPullback (TREND_BEAR_RALLY / TREND_BULL_DIP) for sustained downtrends/uptrends
+          2. VolumeExhaustion (VOLUME_EXHAUSTION_FADE) for liquidity spike capitulations
+        """
         regime = self.detect_regime(indicators)
         self.last_active_regime = regime
+
+        sig_trend = self.trend_pullback_strategy.evaluate_signal(close, indicators, open_price, high, low, volume)
+        if sig_trend:
+            self.last_setup_name = self.trend_pullback_strategy.last_sub_setup
+            return sig_trend
 
         sig_exh = self.exhaustion_strategy.evaluate_signal(close, indicators, open_price, high, low, volume)
         if sig_exh:
@@ -382,6 +438,36 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
             return sig_exh
 
         self.last_setup_name = "NONE"
+        return None
+
+    def evaluate_regime_exit(
+        self,
+        side: str,
+        setup_name: str,
+        indicators: IndicatorValues,
+        bars_held: int,
+        entry_price: float,
+        current_price: float,
+    ) -> Optional[str]:
+        """
+        Behavior-change / regime-invalidation exit:
+        Leaves trend-following positions when held >= 16 bars, underwater (< -0.2%),
+        and macro slope + directional indicator decisively reverse against the trade.
+        """
+        if bars_held < 16 or entry_price <= 0 or not indicators.is_alpha_ready:
+            return None
+        if setup_name not in ("TREND_BEAR_RALLY", "TREND_BULL_DIP"):
+            return None
+
+        unr = (current_price - entry_price) / entry_price if side == "BUY" else (entry_price - current_price) / entry_price
+        if unr > -0.002:
+            return None
+
+        f = indicators.to_alpha_feature_dict()
+        if side == "SELL" and f.get("ema_slow_slope_atr", 0.0) > 0.25 and f.get("di_diff", 0.0) > 10.0:
+            return f"REGIME_FLIP_BULL (slope={f.get('ema_slow_slope_atr', 0.0):.2f}, di={f.get('di_diff', 0.0):.1f})"
+        if side == "BUY" and f.get("ema_slow_slope_atr", 0.0) < -0.25 and f.get("di_diff", 0.0) < -10.0:
+            return f"REGIME_FLIP_BEAR (slope={f.get('ema_slow_slope_atr', 0.0):.2f}, di={f.get('di_diff', 0.0):.1f})"
         return None
 
     def evaluate_signal(self, close: float, indicators: IndicatorValues, open_price: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None, volume: Optional[float] = None) -> Optional[str]:

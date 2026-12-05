@@ -27,7 +27,8 @@ class ProdConfig(BaseConfig):
         cfg.tp_pct_min = float(os.getenv("TP_PCT", "0.014"))
         cfg.sl_pct = float(os.getenv("SL_PCT", "0.009"))
         cfg.cooldown_candles = int(os.getenv("COOLDOWN_CANDLES", "1"))
-        cfg.loss_cooldown_candles = int(os.getenv("LOSS_COOLDOWN_CANDLES", "24"))
+        cfg.loss_cooldown_candles = int(os.getenv("LOSS_COOLDOWN_CANDLES", "12"))
+        cfg.enable_trailing_stop = os.getenv("ENABLE_TRAILING_STOP", "false").lower() in ("true", "1", "yes")
         cfg.breakeven_trigger_pct = float(os.getenv("BREAKEVEN_TRIGGER_PCT", "0.011"))
         cfg.breakeven_buffer_pct = float(os.getenv("BREAKEVEN_BUFFER_PCT", "0.0012"))
         cfg.profit_lock_trigger_pct = float(os.getenv("PROFIT_LOCK_TRIGGER_PCT", "0.0125"))
@@ -38,7 +39,7 @@ class ProdConfig(BaseConfig):
         cfg.max_position_notional_usdt = float(os.getenv("MAX_POSITION_NOTIONAL_USDT", "50000.0"))
         cfg.wallet_risk_fraction = float(os.getenv("WALLET_RISK_FRACTION", "1.0"))
 
-        cfg.use_ml_filter = os.getenv("USE_ML_FILTER", "true").lower() in ("true", "1", "yes")
+        cfg.use_ml_filter = os.getenv("USE_ML_FILTER", "false").lower() in ("true", "1", "yes")
         cfg.ml_model_path = os.getenv("ML_MODEL_PATH", "models/meta_model.joblib")
         cfg.ml_confidence_threshold = float(os.getenv("ML_CONFIDENCE_THRESHOLD", "0.48"))
         cfg.ml_edge_margin = float(os.getenv("ML_EDGE_MARGIN", "0.03"))

@@ -132,3 +132,22 @@ class AlphaEngine:
             confidence=prob,
             reason=reason,
         )
+
+    def check_regime_exit(
+        self,
+        side: str,
+        setup_name: str,
+        indicators: IndicatorValues,
+        bars_held: int,
+        entry_price: float,
+        current_price: float,
+    ) -> Optional[str]:
+        """Delegates behavior-change / regime-invalidation exit checks to the Quant strategy."""
+        return self.quant_strategy.evaluate_regime_exit(
+            side=side,
+            setup_name=setup_name,
+            indicators=indicators,
+            bars_held=bars_held,
+            entry_price=entry_price,
+            current_price=current_price,
+        )

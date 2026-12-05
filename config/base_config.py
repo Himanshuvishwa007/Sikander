@@ -54,7 +54,8 @@ class BaseConfig:
     sl_pct: float = 0.009
     tp_pct_min: float = 0.014
     cooldown_candles: int = 1
-    loss_cooldown_candles: int = 24
+    loss_cooldown_candles: int = 12
+    enable_trailing_stop: bool = False
     breakeven_trigger_pct: float = 0.011
     breakeven_buffer_pct: float = 0.0012
     profit_lock_trigger_pct: float = 0.0125
@@ -64,8 +65,8 @@ class BaseConfig:
     max_drawdown_pct: float = 0.15
     max_position_notional_usdt: float = 50000.0
 
-    # Quant + ML Meta-Labeling Parameters
-    use_ml_filter: bool = True
+    # Quant + Optional ML Meta-Labeling Parameters
+    use_ml_filter: bool = False
     ml_model_path: str = "models/meta_model.joblib"
     ml_confidence_threshold: float = 0.48
     ml_edge_margin: float = 0.03

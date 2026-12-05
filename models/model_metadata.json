@@ -4,7 +4,7 @@
   "risk_parameters": {
     "tp_pct": 0.014,
     "sl_pct": 0.009,
-    "loss_cooldown_candles": 24,
+    "loss_cooldown_candles": 12,
     "max_daily_loss_pct": 0.12
   },
   "features": [
@@ -18,59 +18,59 @@
     "side_code"
   ],
   "feature_importances": {
-    "side_code": 0.0157,
-    "rsi": 0.0053,
-    "adx": 0.0,
-    "vwap_zscore": -0.0005,
-    "atr_pct": -0.0018,
-    "ema_slow_dist_atr": -0.0032,
-    "atr_ratio": -0.0101,
-    "ret_48_atr": -0.0113
+    "ret_48_atr": 0.0214,
+    "rsi": 0.017,
+    "side_code": 0.0086,
+    "ema_slow_dist_atr": 0.0056,
+    "atr_ratio": 0.0011,
+    "adx": 0.0003,
+    "atr_pct": -0.0005,
+    "vwap_zscore": -0.0012
   },
   "dataset_summary": {
     "total_candles": 52500,
-    "total_quant_setups": 867,
-    "train_samples": 627,
-    "test_samples": 240,
-    "target_positive_rate": 0.4787
+    "total_quant_setups": 2253,
+    "train_samples": 1575,
+    "test_samples": 676,
+    "target_positive_rate": 0.466
   },
   "train_cross_validation_scores": [
     {
       "fold": 1,
-      "accuracy": 0.5256,
-      "precision": 0.4828,
-      "recall": 0.8,
-      "auc": 0.4757
+      "accuracy": 0.4911,
+      "precision": 0.4741,
+      "recall": 0.5851,
+      "auc": 0.5092
     },
     {
       "fold": 2,
-      "accuracy": 0.5513,
-      "precision": 0.5534,
-      "recall": 0.7037,
-      "auc": 0.548
+      "accuracy": 0.5013,
+      "precision": 0.4909,
+      "recall": 0.5625,
+      "auc": 0.506
     },
     {
       "fold": 3,
-      "accuracy": 0.5064,
-      "precision": 0.5,
-      "recall": 0.5844,
-      "auc": 0.5285
+      "accuracy": 0.5394,
+      "precision": 0.505,
+      "recall": 0.5574,
+      "auc": 0.5767
     }
   ],
   "out_of_sample_test_metrics": {
-    "accuracy": 0.4208,
-    "precision": 0.3659,
-    "recall": 0.4245,
-    "roc_auc": 0.4219,
-    "brier_score": 0.2544,
+    "accuracy": 0.4601,
+    "precision": 0.3916,
+    "recall": 0.406,
+    "roc_auc": 0.4623,
+    "brier_score": 0.254,
     "confusion_matrix": [
       [
-        56,
-        78
+        190,
+        188
       ],
       [
-        61,
-        45
+        177,
+        121
       ]
     ]
   }

@@ -287,9 +287,10 @@ class TrendPullbackStrategy(BaseStrategy):
 
 class VolumeExhaustionStrategy(BaseStrategy):
     """
-    Quant Dimension 2: Volume & Range Exhaustion Fade.
+    Quant Dimension 2: Crash-Guarded Volume & Range Exhaustion Fade.
     Fades overextended 5m liquidity spikes at 8h Donchian extremes (pos_8h < 0.14 / > 0.86)
-    with RSI exhaustion and minimum ATR fee-coverage floor.
+    with RSI exhaustion, minimum ATR fee-coverage floor, and macro EMA slope guard
+    so it never catches falling knives during sustained market crashes.
     """
 
     def evaluate_signal(self, close: float, indicators: IndicatorValues, open_price: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None, volume: Optional[float] = None) -> Optional[str]:
@@ -298,10 +299,11 @@ class VolumeExhaustionStrategy(BaseStrategy):
         f = indicators.to_alpha_feature_dict()
         if f.get("atr_pct", 0.0) < 0.0010:
             return None
+        slope = f.get("ema_slow_slope_atr", 0.0)
         if f.get("volume_ratio", 0.0) > 1.5 and f.get("range_atr", 0.0) > 1.15:
-            if f.get("pos_8h", 0.5) < 0.14 and f.get("rsi", 50.0) < 38.0:
+            if f.get("pos_8h", 0.5) < 0.14 and f.get("rsi", 50.0) < 38.0 and slope > -0.25:
                 return "BUY"
-            if f.get("pos_8h", 0.5) > 0.86 and f.get("rsi", 50.0) > 62.0:
+            if f.get("pos_8h", 0.5) > 0.86 and f.get("rsi", 50.0) > 62.0 and slope < 0.25:
                 return "SELL"
         return None
 

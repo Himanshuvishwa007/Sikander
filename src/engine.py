@@ -346,6 +346,7 @@ class SikanderEngine:
                 log.warning(f"[{self.symbol}] [RISK VETO] {risk_check.code}: {risk_check.reason}")
                 return
 
+            entry_filled = False
             try:
                 order = self.ems.submit_hybrid_entry(
                     symbol=self.symbol,
@@ -359,6 +360,7 @@ class SikanderEngine:
                     log.info(f"[{self.symbol}] [EMS] Unfilled {decision.execution_mode} ({order.status.value}) — skipped")
                     return
 
+                entry_filled = True
                 filled_qty = order.filled_qty
                 filled_price = self.exchange.get_position_entry(self.symbol) or order.avg_fill_price or entry_ref
 
@@ -409,7 +411,10 @@ class SikanderEngine:
                 )
             except Exception as e:
                 log.error(f"[{self.symbol}] Execution error: {e}")
-                self.cancel_all_algo_orders()
+                # Enforce 10s backoff after order rejection (e.g. -2019) to avoid API spam
+                self.cooldown_until_ms = micro.timestamp_ms + 10_000
+                if entry_filled:
+                    self.cancel_all_algo_orders()
 
     def close_active_position(self, exit_price: float, reason: str) -> None:
         with self._trade_lock:

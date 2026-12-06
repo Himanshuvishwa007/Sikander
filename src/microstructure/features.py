@@ -208,8 +208,8 @@ class MicrostructureEngine:
         a5_qty = sum(q for _, q in asks[:5])
         obi_l5 = (b5_qty - a5_qty) / max(b5_qty + a5_qty, 1e-9)
 
-        bid_depth_usdt_5 = sum(p * q for p, q in bids[:5])
-        ask_depth_usdt_5 = sum(p * q for p, q in asks[:5])
+        bid_depth_usdt_5 = sum(p * q for p, q in bids[:self.depth_levels])
+        ask_depth_usdt_5 = sum(p * q for p, q in asks[:self.depth_levels])
 
         # Weighted Depth Imbalance across L1..L10 (exponentially higher weight near touch)
         w_bid = sum(q / (idx + 1.0) for idx, (_, q) in enumerate(bids))

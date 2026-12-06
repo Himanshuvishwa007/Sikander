@@ -108,10 +108,10 @@ class PortfolioManager:
         base_fraction = float(getattr(self.config, "wallet_risk_fraction", 1.0))
         leverage = int(getattr(self.config, "leverage", 3))
 
-        # Reduce sizing slightly only when portfolio is in >5% drawdown and balance has room
+        # Reduce sizing slightly when in >5% drawdown, and always keep >=10% fee/margin headroom
         dd = self.current_drawdown_pct
         dd_scaler = 0.75 if dd >= 0.05 and (balance * base_fraction * leverage * 0.75) >= 22.0 else 1.0
-        eff_fraction = base_fraction * dd_scaler
+        eff_fraction = min(base_fraction * dd_scaler, 0.90)
 
         margin = balance * eff_fraction
         notional = margin * leverage

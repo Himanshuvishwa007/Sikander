@@ -54,8 +54,8 @@ class BaseConfig:
 
     # Arbitration & Pre-Trade Risk Limits
     max_spread_bps: float = 3.5
-    min_book_depth_usdt: float = 2500.0
-    min_depth_coverage_mult: float = 2.0
+    min_book_depth_usdt: float = 500.0
+    min_depth_coverage_mult: float = 1.5
     min_net_edge_bps: float = 1.5
     conflict_edge_margin_bps: float = 2.0
     max_allowed_leverage: int = 10

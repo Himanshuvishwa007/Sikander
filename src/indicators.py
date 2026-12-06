@@ -48,8 +48,17 @@ class IndicatorValues:
     atr: Optional[float]
     ema: Optional[float]             # EMA 200 (Slow Baseline)
     ema_fast: Optional[float] = None # EMA 20 (Fast Momentum)
+    ema_mid: Optional[float] = None  # EMA 50 (Medium Momentum Baseline)
     ema_macro: Optional[float] = None # EMA 288 (24h Baseline)
     ema_slope: Optional[float] = None # EMA 200 slope over 12 candles
+    bb_mid: Optional[float] = None
+    bb_upper: Optional[float] = None
+    bb_lower: Optional[float] = None
+    bb_zscore: Optional[float] = None
+    bb_width_rank: Optional[float] = None
+    ema20_50_atr: Optional[float] = None
+    ema50_slope_atr: Optional[float] = None
+    candle_count: int = 0
     alpha_features: Dict[str, float] = field(default_factory=dict)
 
     @property
@@ -142,7 +151,10 @@ class IndicatorTracker:
         self.plus_dm_queue: deque = deque(maxlen=adx_period)
         self.minus_dm_queue: deque = deque(maxlen=adx_period)
         self.vol_queue: deque = deque(maxlen=20)
+        self.bb_queue: deque = deque(maxlen=20)
+        self.bb_width_hist: deque = deque(maxlen=96)
         self.ema_fast_history: deque = deque(maxlen=7)
+        self.ema_mid_history: deque = deque(maxlen=7)
         self.ema_history: deque = deque(maxlen=ema_slope_lookback + 1)
 
         # Running sums for O(1) variance/mean updates
@@ -150,6 +162,8 @@ class IndicatorTracker:
         self.vwap_vol_sum: float = 0.0
         self.close_sum: float = 0.0
         self.close_sq_sum: float = 0.0
+        self.bb_sum: float = 0.0
+        self.bb_sq_sum: float = 0.0
         self.vol_sma_sum: float = 0.0
         self.tr14_sum: float = 0.0
         self.tr96_sum: float = 0.0
@@ -164,10 +178,12 @@ class IndicatorTracker:
 
         self.alpha_ema = 2.0 / (ema_period + 1.0)
         self.alpha_ema_fast = 2.0 / (ema_fast_period + 1.0)
+        self.alpha_ema_mid = 2.0 / (50.0 + 1.0)
         self.alpha_ema_macro = 2.0 / (ema_macro_period + 1.0)
 
         self.ema: Optional[float] = None
         self.ema_fast: Optional[float] = None
+        self.ema_mid: Optional[float] = None
         self.ema_macro: Optional[float] = None
         self.candle_count: int = 0
 
@@ -307,15 +323,44 @@ class IndicatorTracker:
         else:
             self.ema_fast += self.alpha_ema_fast * (close - self.ema_fast)
 
+        if self.ema_mid is None:
+            self.ema_mid = close
+        else:
+            self.ema_mid += self.alpha_ema_mid * (close - self.ema_mid)
+
         if self.ema_macro is None:
             self.ema_macro = close
         else:
             self.ema_macro += self.alpha_ema_macro * (close - self.ema_macro)
 
+        # O(1) 20-bar Bollinger Bands & Bandwidth Rank
+        if len(self.bb_queue) == self.bb_queue.maxlen:
+            old_bb = self.bb_queue[0]
+            self.bb_sum -= old_bb
+            self.bb_sq_sum -= old_bb * old_bb
+        self.bb_queue.append(close)
+        self.bb_sum += close
+        self.bb_sq_sum += close * close
+
+        nb = len(self.bb_queue)
+        bb_mid = self.bb_sum / nb
+        bb_var = max(0.0, (self.bb_sq_sum / nb) - (bb_mid * bb_mid))
+        bb_std = math.sqrt(bb_var)
+        bb_upper = bb_mid + 2.0 * bb_std
+        bb_lower = bb_mid - 2.0 * bb_std
+        bb_zscore = (close - bb_mid) / bb_std if bb_std > 1e-9 else 0.0
+        bb_width_pct = (4.0 * bb_std) / bb_mid if bb_mid > 0 else 0.0
+        self.bb_width_hist.append(bb_width_pct)
+        bb_width_rank = sum(1 for x in self.bb_width_hist if x <= bb_width_pct) / len(self.bb_width_hist)
+
         self.ema_fast_history.append(self.ema_fast)
+        self.ema_mid_history.append(self.ema_mid)
         self.ema_history.append(self.ema)
         ema_slope = (self.ema - self.ema_history[0]) if len(self.ema_history) > self.ema_slope_lookback else 0.0
         ema_fast_slope = (self.ema_fast - self.ema_fast_history[0]) if len(self.ema_fast_history) >= 7 else 0.0
+        ema50_slope = (self.ema_mid - self.ema_mid_history[0]) if len(self.ema_mid_history) >= 7 else 0.0
+        ema20_50_atr = ((self.ema_fast - self.ema_mid) / atr) if (atr and atr > 0) else 0.0
+        ema50_slope_atr = (ema50_slope / atr) if (atr and atr > 0) else 0.0
 
         self.prev_close = close
         self.prev_high = high
@@ -386,8 +431,17 @@ class IndicatorTracker:
             atr=atr,
             ema=self.ema,
             ema_fast=self.ema_fast,
+            ema_mid=self.ema_mid,
             ema_macro=self.ema_macro,
             ema_slope=ema_slope,
+            bb_mid=bb_mid,
+            bb_upper=bb_upper,
+            bb_lower=bb_lower,
+            bb_zscore=bb_zscore,
+            bb_width_rank=bb_width_rank,
+            ema20_50_atr=ema20_50_atr,
+            ema50_slope_atr=ema50_slope_atr,
+            candle_count=self.candle_count,
             alpha_features=alpha_feats
         )
 

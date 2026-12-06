@@ -1,7 +1,14 @@
 import unittest
 from config.base_config import BaseConfig
-from src.indicators import IndicatorTracker
-from src.strategy import AdaptiveMultiRegimeStrategy, MarketRegime, TradeTargets
+from src.indicators import IndicatorTracker, IndicatorValues
+from src.strategy import (
+    AdaptiveMultiRegimeStrategy,
+    BollingerVolEngine,
+    RSIExhaustionEngine,
+    EMAAdaptiveEngine,
+    MarketRegime,
+    TradeTargets,
+)
 from src.risk.risk_engine import IndependentRiskEngine
 
 
@@ -52,6 +59,34 @@ class TestUnitStrategy(unittest.TestCase):
         )
         self.assertIsNotNone(new_sl_2)
         self.assertGreaterEqual(new_sl_2, 1006.0)
+
+    def test_adaptive_multi_engine_routing_and_shadow_gate(self):
+        base_feats = {
+            "atr_pct": 0.002, "rsi": 30.0, "rsi_slope_3": 0.0, "adx": 22.0,
+            "di_diff": 0.0, "atr_ratio": 1.30, "atr_rank_24h": 0.6, "range_atr": 1.2,
+            "body_ratio": 0.3, "upper_wick": 0.05, "lower_wick": 0.25, "volume_ratio": 1.5,
+            "consec_bars": -4.0, "ret_1_atr": -0.5, "ret_3_atr": -1.0, "ret_12_atr": -1.2,
+            "ret_48_atr": -0.5, "ret_96_atr": -0.5, "ret_288_atr": -1.0, "vwap_zscore": -1.5,
+            "band_width_pct": 0.02, "pos_2h": 0.2, "pos_8h": 0.2, "pos_24h": 0.3,
+            "ema_fast_dist_atr": -1.2, "ema_slow_dist_atr": -0.5,
+            "ema_fast_slope_atr": -0.1, "ema_slow_slope_atr": 0.0,
+        }
+        vals = IndicatorValues(
+            vwap=2000.0, vwap_std=10.0, upper_band=2015.0, lower_band=1985.0,
+            rsi=30.0, adx=22.0, atr=4.0, ema=2000.0, ema_fast=1992.0, ema_mid=1999.0,
+            bb_mid=2000.0, bb_upper=2016.0, bb_lower=1984.0, bb_zscore=-2.1,
+            bb_width_rank=0.80, ema20_50_atr=-1.75, ema50_slope_atr=0.0,
+            candle_count=120, alpha_features=base_feats,
+        )
+        # In high-volatility expansion (atr_ratio=1.30, bb_z=-2.1), BollingerVolEngine wins priority
+        sig = self.strat.evaluate_quant_candidate(close=1980.0, indicators=vals, high=1985.0, low=1978.0, volume=200.0)
+        self.assertEqual(sig, "BUY")
+        self.assertEqual(self.strat.last_setup_name, "BB_VOL_ENGINE")
+
+        # Verify individual engine classes can evaluate directly
+        self.assertEqual(BollingerVolEngine(self.cfg).evaluate_signal(1980.0, vals), "BUY")
+        self.assertEqual(RSIExhaustionEngine(self.cfg).evaluate_signal(1980.0, vals), "BUY")
+        self.assertEqual(EMAAdaptiveEngine(self.cfg).evaluate_stretch(vals), "BUY")
 
 
 if __name__ == "__main__":

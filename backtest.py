@@ -71,15 +71,16 @@ def run_simulation(
     batch_indices = []
     batch_vectors = []
 
+    shadow_warmup_idx = max(300, eval_start_idx - 3000)
     for i, c in enumerate(candles):
         open_p, high, low, close, vol = float(c[1]), float(c[2]), float(c[3]), float(c[4]), float(c[5])
         vals = tracker.update(close=close, volume=vol, high=high, low=low, open_price=open_p)
         indicator_list[i] = vals
-        if i >= eval_start_idx and vals.is_complete:
+        if i >= shadow_warmup_idx and vals.is_complete:
             raw_sig = strat.evaluate_quant_candidate(
                 close=close, indicators=vals, open_price=open_p, high=high, low=low, volume=vol
             )
-            if raw_sig:
+            if i >= eval_start_idx and raw_sig:
                 regime = strat.last_active_regime
                 regime_code = strat.regime_to_code(regime)
                 quant_candidates[i] = (raw_sig, strat.last_setup_name, regime_code)
@@ -279,7 +280,12 @@ def main():
     print(f"{'Net Strategy Return (After Fees)':<35} | {res_quant['net_return']:<+23.2f}% | {res_hybrid['net_return']:<+21.2f}%")
     print(f"{'Max Drawdown':<35} | {res_quant['max_drawdown']:<23.2f}% | {res_hybrid['max_drawdown']:<21.2f}%")
     print("-" * 88)
-    print(f"** Multi-Dim Quant Advantage over ML-Filtered: {alpha_boost:+.2f}% **")
+    print(f"** Adaptive Multi-Engine Quant Advantage over ML-Filtered: {alpha_boost:+.2f}% **")
+    engine_mix: Dict[str, int] = {}
+    for t in res_quant["trades"]:
+        stp = t.get("setup", "UNKNOWN")
+        engine_mix[stp] = engine_mix.get(stp, 0) + 1
+    print(f"Engine Trade Breakdown: {engine_mix}")
     print("=" * 88)
 
 

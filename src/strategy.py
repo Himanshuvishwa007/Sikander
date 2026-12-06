@@ -1,9 +1,10 @@
 import logging
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_UP, ROUND_DOWN
 from enum import Enum
-from typing import Optional, Any
+from typing import Optional, Any, Dict, List, Tuple
 
 from src.indicators import IndicatorValues
 from src.ml_signal import MLDirectionalModel, MLPrediction
@@ -377,12 +378,117 @@ class VwapZMeanReversionStrategy(BaseStrategy):
         return None
 
 
+class BollingerVolEngine(BaseStrategy):
+    """
+    Engine 1: High-Volatility 20-Bar Bollinger Band Engine (BB_VOL_ENGINE).
+    Activates in expanding volatility regimes (atr_ratio >= 1.15 or bb_width_rank >= 0.65)
+    and captures fast 5m Bollinger stretches with volume surge and crash protection.
+    """
+
+    def evaluate_signal(self, close: float, indicators: IndicatorValues, open_price: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None, volume: Optional[float] = None) -> Optional[str]:
+        if not indicators.is_alpha_ready or indicators.bb_zscore is None:
+            return None
+        f = indicators.to_alpha_feature_dict()
+        if f.get("atr_pct", 0.0) < 0.0010:
+            return None
+        bb_rank = indicators.bb_width_rank if indicators.bb_width_rank is not None else 0.5
+        if not (f.get("atr_ratio", 1.0) >= 1.15 or bb_rank >= 0.65):
+            return None
+        bb_z = indicators.bb_zscore
+        rsi = f.get("rsi", 50.0)
+        vol_r = f.get("volume_ratio", 0.0)
+        r288 = f.get("ret_288_atr", 0.0)
+        slope = f.get("ema_slow_slope_atr", 0.0)
+        if bb_z < -1.8 and rsi < 38.0 and vol_r > 1.20 and r288 > -5.0 and slope > -0.35:
+            return "BUY"
+        if bb_z > 1.8 and rsi > 62.0 and vol_r > 1.20 and r288 < 5.0 and slope < 0.35:
+            return "SELL"
+        return None
+
+
+class RSIExhaustionEngine(BaseStrategy):
+    """
+    Engine 2: Fast 5m RSI Exhaustion Engine (RSI_EXHAUST_ENGINE).
+    Captures consecutive-bar exhaustion spikes with rejection wicks without slow 2h/8h lag,
+    protected by macro EMA slope filters against runaway one-way waterfalls.
+    """
+
+    def evaluate_signal(self, close: float, indicators: IndicatorValues, open_price: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None, volume: Optional[float] = None) -> Optional[str]:
+        if not indicators.is_alpha_ready:
+            return None
+        f = indicators.to_alpha_feature_dict()
+        if f.get("atr_pct", 0.0) < 0.0010:
+            return None
+        rsi = f.get("rsi", 50.0)
+        consec = f.get("consec_bars", 0.0)
+        slope = f.get("ema_slow_slope_atr", 0.0)
+        if rsi < 34.0 and consec <= -3.0 and f.get("lower_wick", 0.0) > 0.18 and slope > -0.15:
+            return "BUY"
+        if rsi > 66.0 and consec >= 3.0 and f.get("upper_wick", 0.0) > 0.18 and slope < 0.15:
+            return "SELL"
+        return None
+
+
+class EMAAdaptiveEngine(BaseStrategy):
+    """
+    Engine 3: Fast 5m EMA Adaptive Engine (EMA_STRETCH_ENGINE + EMA_TREND_ENGINE).
+      - Mode A (EMA_STRETCH_ENGINE): Snapback when fast EMA20 overextends vs EMA50.
+      - Mode B (EMA_TREND_ENGINE): Fast 5m pullback inside strong directional ADX/ret_48 trends,
+        gated causally by the parent selector's rolling shadow performance tracker.
+    """
+
+    def evaluate_stretch(self, indicators: IndicatorValues) -> Optional[str]:
+        if not indicators.is_alpha_ready or indicators.ema20_50_atr is None:
+            return None
+        f = indicators.to_alpha_feature_dict()
+        if f.get("atr_pct", 0.0) < 0.0010:
+            return None
+        e20_50 = indicators.ema20_50_atr
+        e_fast_d = f.get("ema_fast_dist_atr", 0.0)
+        body = f.get("body_ratio", 0.0)
+        rsi = f.get("rsi", 50.0)
+        slope = f.get("ema_slow_slope_atr", 0.0)
+        if e20_50 < -1.5 and e_fast_d < -1.0 and body > 0.15 and rsi < 38.0 and slope > -0.35:
+            return "BUY"
+        if e20_50 > 1.5 and e_fast_d > 1.0 and body < -0.15 and rsi > 62.0 and slope < 0.35:
+            return "SELL"
+        return None
+
+    def evaluate_trend_pullback(self, indicators: IndicatorValues) -> Optional[str]:
+        if not indicators.is_alpha_ready or indicators.ema20_50_atr is None:
+            return None
+        f = indicators.to_alpha_feature_dict()
+        if f.get("atr_pct", 0.0) < 0.0010 or f.get("adx", 0.0) < 30.0:
+            return None
+        r48 = f.get("ret_48_atr", 0.0)
+        slope = f.get("ema_slow_slope_atr", 0.0)
+        e20_50 = indicators.ema20_50_atr
+        e_fast_d = f.get("ema_fast_dist_atr", 0.0)
+        rsi = f.get("rsi", 50.0)
+        body = f.get("body_ratio", 0.0)
+        if r48 > 1.5 and slope >= 0.15 and e20_50 > 0.4 and e_fast_d < -0.3 and rsi < 48.0 and body > 0.10:
+            return "BUY"
+        if r48 < -1.5 and slope <= -0.15 and e20_50 < -0.4 and e_fast_d > 0.3 and rsi > 52.0 and body < -0.10:
+            return "SELL"
+        return None
+
+    def evaluate_signal(self, close: float, indicators: IndicatorValues, open_price: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None, volume: Optional[float] = None) -> Optional[str]:
+        return self.evaluate_stretch(indicators) or self.evaluate_trend_pullback(indicators)
+
+
 class AdaptiveMultiRegimeStrategy(BaseStrategy):
     """
-    Quantitative Multi-Regime Setup Generator + Optional ML Meta-Filter.
-    Routes RANGING regimes to VwapZMeanReversion and BREAKOUT/TRENDING spikes
-    to VolumeExhaustionStrategy, then gates candidates through MLMetaFilter.
+    Adaptive Multi-Engine Quant Selector + Optional ML Meta-Filter.
+    Dynamically chooses between fast 5m specialized engines based on live market regime
+    and causal rolling shadow outcome reliability:
+      1. BollingerVolEngine  (BB_VOL_ENGINE)     — Best in high-volatility expansions
+      2. RSIExhaustionEngine (RSI_EXHAUST_ENGINE) — Fast 5m exhaustion reversals
+      3. EMAAdaptiveEngine   (EMA_STRETCH_ENGINE / shadow-gated EMA_TREND_ENGINE)
     """
+    SHADOW_WINDOW = 12
+    SHADOW_FEE_RT = 0.0008
+    SHADOW_MAX_HOLD = 96
+
     def __init__(self, config: Any, ml_filter: Optional[Any] = None):
         super().__init__(config)
         self.breakout_strategy = VwapBreakoutStrategy(config)
@@ -390,11 +496,16 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
         self.exhaustion_strategy = VolumeExhaustionStrategy(config)
         self.trend_pullback_strategy = TrendRallyPullbackStrategy(config)
         self.trend_strategy = TrendPullbackStrategy(config)
+        self.bollinger_engine = BollingerVolEngine(config)
+        self.rsi_engine = RSIExhaustionEngine(config)
+        self.ema_engine = EMAAdaptiveEngine(config)
         self.ml_filter = ml_filter
         self.last_active_regime: Optional[MarketRegime] = None
         self.last_setup_name: str = "NONE"
         self.last_ml_confidence: Optional[float] = None
         self.last_ml_reason: str = ""
+        self._shadow_open: Dict[str, Optional[Tuple[str, float, float, float, int]]] = {}
+        self._shadow_hist: Dict[str, deque] = {}
 
     def detect_regime(self, indicators: IndicatorValues) -> MarketRegime:
         adx_val = indicators.adx if indicators.adx is not None else 22.0
@@ -412,6 +523,46 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
             return 1.0
         return 2.0
 
+    def _update_shadow_trackers(self, high: float, low: float, close: float) -> None:
+        """Resolves open causal shadow positions bar-by-bar using Risk Engine TP/SL."""
+        tp_pct = float(getattr(self.config, "tp_pct_min", 0.014))
+        sl_pct = float(getattr(self.config, "sl_pct", 0.009))
+        for eng_name in list(self._shadow_open.keys()):
+            so = self._shadow_open[eng_name]
+            if so is None:
+                continue
+            s_side, s_entry, s_tp, s_sl, s_bh = so
+            s_bh += 1
+            s_exit: Optional[float] = None
+            if s_side == "BUY":
+                if low <= s_sl:
+                    s_exit = s_sl
+                elif high >= s_tp:
+                    s_exit = s_tp
+            else:
+                if high >= s_sl:
+                    s_exit = s_sl
+                elif low <= s_tp:
+                    s_exit = s_tp
+            if s_exit is None and s_bh >= self.SHADOW_MAX_HOLD:
+                s_exit = close
+            if s_exit is not None:
+                gross = (s_exit - s_entry) / s_entry if s_side == "BUY" else (s_entry - s_exit) / s_entry
+                net_pct = (gross - self.SHADOW_FEE_RT) * 100.0
+                self._shadow_hist.setdefault(eng_name, deque(maxlen=self.SHADOW_WINDOW)).append(net_pct)
+                self._shadow_open[eng_name] = None
+            else:
+                self._shadow_open[eng_name] = (s_side, s_entry, s_tp, s_sl, s_bh)
+
+    def _open_shadow_signal(self, eng_name: str, side: str, close: float) -> None:
+        if self._shadow_open.get(eng_name) is not None or close <= 0:
+            return
+        tp_pct = float(getattr(self.config, "tp_pct_min", 0.014))
+        sl_pct = float(getattr(self.config, "sl_pct", 0.009))
+        s_tp = close * (1.0 + tp_pct) if side == "BUY" else close * (1.0 - tp_pct)
+        s_sl = close * (1.0 - sl_pct) if side == "BUY" else close * (1.0 + sl_pct)
+        self._shadow_open[eng_name] = (side, close, s_tp, s_sl, 0)
+
     def evaluate_quant_candidate(
         self,
         close: float,
@@ -422,22 +573,72 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
         volume: Optional[float] = None,
     ) -> Optional[str]:
         """
-        Evaluates multi-dimensional market behavior setups:
-          1. TrendRallyPullback (TREND_BEAR_RALLY / TREND_BULL_DIP) for sustained downtrends/uptrends
-          2. VolumeExhaustion (VOLUME_EXHAUSTION_FADE) for liquidity spike capitulations
+        Evaluates all fast 5m specialized indicator engines (Bollinger, RSI, EMA Stretch/Trend),
+        tracks causal shadow reliability, and dynamically selects the highest-scoring engine
+        matched to current market behavior.
         """
         regime = self.detect_regime(indicators)
         self.last_active_regime = regime
 
-        sig_trend = self.trend_pullback_strategy.evaluate_signal(close, indicators, open_price, high, low, volume)
-        if sig_trend:
-            self.last_setup_name = self.trend_pullback_strategy.last_sub_setup
-            return sig_trend
+        h_val = high if high is not None else close
+        l_val = low if low is not None else close
+        self._update_shadow_trackers(high=h_val, low=l_val, close=close)
 
-        sig_exh = self.exhaustion_strategy.evaluate_signal(close, indicators, open_price, high, low, volume)
-        if sig_exh:
-            self.last_setup_name = "VOLUME_EXHAUSTION_FADE"
-            return sig_exh
+        if not indicators.is_alpha_ready:
+            self.last_setup_name = "NONE"
+            return None
+
+        # Ensure slow ATR (96) and BB bandwidth rank (96) buffers are warmed before trading
+        min_warmup = min(int(getattr(self.config, "vwap_period", 288)), 96)
+        if getattr(indicators, "candle_count", 0) > 0 and indicators.candle_count < min_warmup:
+            self.last_setup_name = "NONE"
+            return None
+
+        f = indicators.to_alpha_feature_dict()
+        bb_rank = indicators.bb_width_rank if indicators.bb_width_rank is not None else 0.5
+        is_highvol = f.get("atr_ratio", 1.0) >= 1.15 or bb_rank >= 0.65
+
+        candidates: List[Tuple[str, str, float]] = []
+
+        sig_rsi = self.rsi_engine.evaluate_signal(close, indicators, open_price, high, low, volume)
+        if sig_rsi:
+            candidates.append(("RSI_EXHAUST_ENGINE", sig_rsi, 1.20 if not is_highvol else 0.80))
+
+        sig_bb = self.bollinger_engine.evaluate_signal(close, indicators, open_price, high, low, volume)
+        if sig_bb:
+            candidates.append(("BB_VOL_ENGINE", sig_bb, 1.30))
+
+        sig_ema_st = self.ema_engine.evaluate_stretch(indicators)
+        if sig_ema_st:
+            candidates.append(("EMA_STRETCH_ENGINE", sig_ema_st, 1.10))
+
+        sig_ema_tr = self.ema_engine.evaluate_trend_pullback(indicators)
+        if sig_ema_tr:
+            candidates.append(("EMA_TREND_ENGINE", sig_ema_tr, 1.40))
+
+        for cname, cside, _ in candidates:
+            self._open_shadow_signal(cname, cside, close)
+
+        best_name: Optional[str] = None
+        best_side: Optional[str] = None
+        best_score = -999.0
+
+        for cname, cside, base_prio in candidates:
+            hist = self._shadow_hist.get(cname)
+            # Gate directional trend continuation strictly by causal rolling reliability
+            if cname == "EMA_TREND_ENGINE":
+                if not hist or len(hist) < 8 or (sum(hist) / len(hist)) < 0.15:
+                    continue
+            sh_bonus = ((sum(hist) / len(hist)) * 0.5) if (hist and len(hist) >= 4) else 0.0
+            score = base_prio + sh_bonus
+            if score > best_score:
+                best_score = score
+                best_name = cname
+                best_side = cside
+
+        if best_name and best_side:
+            self.last_setup_name = best_name
+            return best_side
 
         self.last_setup_name = "NONE"
         return None
@@ -453,12 +654,12 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
     ) -> Optional[str]:
         """
         Behavior-change / regime-invalidation exit:
-        Leaves trend-following positions when held >= 16 bars, underwater (< -0.2%),
+        Leaves directional trend trades when held >= 16 bars, underwater (< -0.2%),
         and macro slope + directional indicator decisively reverse against the trade.
         """
         if bars_held < 16 or entry_price <= 0 or not indicators.is_alpha_ready:
             return None
-        if setup_name not in ("TREND_BEAR_RALLY", "TREND_BULL_DIP"):
+        if setup_name not in ("EMA_TREND_ENGINE", "TREND_BEAR_RALLY", "TREND_BULL_DIP"):
             return None
 
         unr = (current_price - entry_price) / entry_price if side == "BUY" else (entry_price - current_price) / entry_price

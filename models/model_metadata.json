@@ -4,7 +4,7 @@
   "risk_parameters": {
     "tp_pct": 0.014,
     "sl_pct": 0.009,
-    "loss_cooldown_candles": 12,
+    "loss_cooldown_candles": 4,
     "max_daily_loss_pct": 0.12
   },
   "features": [
@@ -18,59 +18,59 @@
     "side_code"
   ],
   "feature_importances": {
-    "ret_48_atr": 0.0214,
-    "rsi": 0.017,
-    "side_code": 0.0086,
-    "ema_slow_dist_atr": 0.0056,
-    "atr_ratio": 0.0011,
-    "adx": 0.0003,
-    "atr_pct": -0.0005,
-    "vwap_zscore": -0.0012
+    "ema_slow_dist_atr": 0.0123,
+    "rsi": 0.0049,
+    "side_code": 0.0031,
+    "adx": 0.0019,
+    "vwap_zscore": 0.0018,
+    "ret_48_atr": 0.0001,
+    "atr_ratio": -0.0011,
+    "atr_pct": -0.0072
   },
   "dataset_summary": {
     "total_candles": 52500,
-    "total_quant_setups": 2253,
-    "train_samples": 1575,
-    "test_samples": 676,
-    "target_positive_rate": 0.466
+    "total_quant_setups": 2090,
+    "train_samples": 1456,
+    "test_samples": 633,
+    "target_positive_rate": 0.4665
   },
   "train_cross_validation_scores": [
     {
       "fold": 1,
-      "accuracy": 0.4911,
-      "precision": 0.4741,
-      "recall": 0.5851,
-      "auc": 0.5092
+      "accuracy": 0.5137,
+      "precision": 0.4316,
+      "recall": 0.543,
+      "auc": 0.5195
     },
     {
       "fold": 2,
-      "accuracy": 0.5013,
-      "precision": 0.4909,
-      "recall": 0.5625,
-      "auc": 0.506
+      "accuracy": 0.5247,
+      "precision": 0.528,
+      "recall": 0.6108,
+      "auc": 0.4944
     },
     {
       "fold": 3,
-      "accuracy": 0.5394,
-      "precision": 0.505,
-      "recall": 0.5574,
-      "auc": 0.5767
+      "accuracy": 0.5302,
+      "precision": 0.5391,
+      "recall": 0.6561,
+      "auc": 0.5338
     }
   ],
   "out_of_sample_test_metrics": {
-    "accuracy": 0.4601,
-    "precision": 0.3916,
-    "recall": 0.406,
-    "roc_auc": 0.4623,
-    "brier_score": 0.254,
+    "accuracy": 0.4597,
+    "precision": 0.4034,
+    "recall": 0.4175,
+    "roc_auc": 0.4474,
+    "brier_score": 0.2553,
     "confusion_matrix": [
       [
-        190,
-        188
+        172,
+        176
       ],
       [
-        177,
-        121
+        166,
+        119
       ]
     ]
   }

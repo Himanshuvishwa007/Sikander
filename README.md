@@ -57,8 +57,8 @@ Sikander/
 │   │   └── database.py             # TradingDatabase (portable single-file SQLite)
 │   ├── monitoring/
 │   │   └── logger.py               # Optional structured logging helper (deferred)
-│   ├── indicators.py               # O(1) 28-feature causal indicator & microstructure engine
-│   ├── strategy.py                 # TrendRallyPullback, Crash-Guarded VolumeExhaustion & Regime Exit
+│   ├── indicators.py               # O(1) causal indicator engine (VWAP, 20-bar BB, RSI, ADX, EMA20/50/200)
+│   ├── strategy.py                 # Adaptive Multi-Engine Quant Strategy (Bollinger + RSI + EMA) & Regime Exit
 │   ├── ml_filter.py                # Optional Scikit-learn + XGBoost ML Meta-Filter
 │   ├── ml_signal.py                # Legacy directional ML signal module
 │   ├── exchange.py                 # Binance USDT-M Futures REST & AlgoOrder client
@@ -89,18 +89,21 @@ Sikander/
 
 ---
 
-## 3. Multi-Dimensional Quant Alpha, Regime-Shift Exit & Risk Parameters
+## 3. Adaptive Multi-Engine Quant Alpha, Regime-Shift Exit & Risk Parameters
 
-- **Multi-Dimensional Market-Behavior Setups (`AdaptiveMultiRegimeStrategy`)**:
-  - **Dimension 1 — Macro Trend Rally/Dip (`TrendRallyPullbackStrategy`)**: Shorts `2h` rallies (`TREND_BEAR_RALLY`) during sustained downtrends (`ret_96_atr < -1.5`, `ema_slow_slope < -0.3`) and buys `2h` dips (`TREND_BULL_DIP`) during sustained uptrends.
-  - **Dimension 2 — Crash-Guarded Volume Exhaustion (`VolumeExhaustionStrategy`)**: Fades overextended liquidity spikes (`volume_ratio > 1.5`, `range_atr > 1.15`, `pos_8h < 0.14 / > 0.86`, `rsi < 38 / > 62`) with macro EMA slope protection (`ema_slow_slope_atr > -0.25` for `BUY`, `< 0.25` for `SELL`).
-  - **Behavior-Change Exit (`evaluate_regime_exit`)**: Automatically closes underwater trend trades after `16+` bars if macro slope and directional index reverse against the trade (`REGIME_SHIFT_EXIT`).
+- **Adaptive Multi-Engine Quant Selector (`AdaptiveMultiRegimeStrategy`, zero 2h/8h lag)**:
+  - **Engine 1 — High-Volatility Bollinger Engine (`BollingerVolEngine` / `BB_VOL_ENGINE`)**: Activates in expanding volatility (`atr_ratio >= 1.15` or `bb_width_rank >= 0.65`), trading `20-bar` Bollinger extensions (`|bb_zscore| > 1.8`, `volume_ratio > 1.20`, `rsi < 38 / > 62`) with `ret_288_atr` and macro EMA slope crash-protection.
+  - **Engine 2 — Fast `5m` RSI Exhaustion Engine (`RSIExhaustionEngine` / `RSI_EXHAUST_ENGINE`)**: Captures consecutive `5m` exhaustion candles (`rsi < 34 / > 66`, `consec_bars <= -3 / >= 3`, wick rejection `> 0.18`) guarded by macro EMA slope (`ema_slow_slope_atr > -0.15 / < 0.15`).
+  - **Engine 3 — Fast EMA Adaptive Engine (`EMAAdaptiveEngine`)**:
+    - **`EMA_STRETCH_ENGINE`**: Fades fast `EMA(20)` vs `EMA(50)` overextensions (`|ema20_50_atr| > 1.5`, `|ema_fast_dist_atr| > 1.0`, reversal candle body, RSI).
+    - **`EMA_TREND_ENGINE` (Causally Shadow-Gated)**: Pullback continuation inside strong directional trends (`adx >= 30`, `|ret_48_atr| > 1.5`, `EMA20/50` alignment), enabled automatically only when its rolling 12-trade causal shadow tracker shows positive expectancy (`>= +0.15%`).
+  - **Behavior-Change Exit (`evaluate_regime_exit`)**: Automatically closes underwater directional trend trades after `16+` bars if macro slope and directional index reverse against the trade (`REGIME_SHIFT_EXIT`).
 - **ML Meta-Filter (`MLMetaFilter`, Optional)**:
-  - Toggleable via `USE_ML_FILTER=true|false` (`false` by default because multi-dimensional Quant-Only outperformed Quant+ML on unseen 30% OOS backtests).
+  - Toggleable via `USE_ML_FILTER=true|false` (`false` by default; retrained on Adaptive Multi-Engine setups so both Quant-Only and Quant+ML work cleanly).
 - **Independent Risk Management (`IndependentRiskEngine`)**:
   - Hard Take Profit: **`+1.4%`** | Hard Stop Loss: **`-0.9%`** (`1.56:1 R:R`)
   - Trailing Stop: Disabled by default (`ENABLE_TRAILING_STOP=false`) so `+1.4%` TP winners are not choked prematurely (optional 2-stage break-even/profit-lock available via config).
-  - Post-Loss Cooldown: **`12` candles (1h)** after a losing trade, `1` candle after wins.
+  - Post-Loss Cooldown: **`4` candles (20m)** after a losing trade, `1` candle (`5m`) after wins.
   - Hard Pre-Trade Vetoes: Max Drawdown Halt (`15%`, sticky), Daily Loss Halt (`12%`, auto-resets at UTC midnight), Leverage Cap (`10x`), Min/Max Notional checks.
 
 ---

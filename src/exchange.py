@@ -132,22 +132,45 @@ class BinanceExchange:
             log.error(f"[{symbol}] Failed to set leverage to {leverage}x: {e}")
             raise
 
-    def get_balance(self) -> float:
-        """Returns available (free) USDT margin balance from futures account."""
+    @staticmethod
+    def _extract_asset_entry(acc: Dict[str, Any], quote_asset: str = "USDT") -> Optional[Dict[str, Any]]:
+        for item in acc.get("assets", []) or []:
+            if str(item.get("asset", "")).upper() == quote_asset.upper():
+                return item
+        return None
+
+    def get_balance(self, quote_asset: str = "USDT") -> float:
+        """
+        Returns free available quote-asset (USDT) margin balance.
+        Reads the exact USDT row in Single-Asset Mode so non-USDT balances
+        do not inflate ETHUSDT sizing and cause -2019 Margin is insufficient.
+        """
         try:
             acc = self.client.futures_account()
+            multi = bool(acc.get("multiAssetsMargin", False))
+            usdt_row = self._extract_asset_entry(acc, quote_asset)
+            if usdt_row is not None and not multi:
+                return float(usdt_row.get("availableBalance", 0.0))
             return float(acc.get("availableBalance", 0.0))
         except Exception as e:
             log.error(f"Failed to fetch available balance: {e}")
             return 0.0
 
-    def get_equity(self) -> float:
+    def get_equity(self, quote_asset: str = "USDT") -> float:
         """
-        Returns total futures account equity (totalMarginBalance = wallet + unrealized PnL)
-        so locked margin from open orders/positions never triggers false drawdown halts.
+        Returns futures account equity (marginBalance = wallet + unrealized PnL)
+        in quote asset (Single-Asset Mode) or totalMarginBalance (Multi-Assets Mode).
         """
         try:
             acc = self.client.futures_account()
+            multi = bool(acc.get("multiAssetsMargin", False))
+            usdt_row = self._extract_asset_entry(acc, quote_asset)
+            if usdt_row is not None and not multi:
+                for key in ("marginBalance", "walletBalance", "availableBalance"):
+                    val = usdt_row.get(key)
+                    if val is not None and float(val) > 0:
+                        return float(val)
+                return 0.0
             for key in ("totalMarginBalance", "totalWalletBalance", "availableBalance"):
                 val = acc.get(key)
                 if val is not None and float(val) > 0:

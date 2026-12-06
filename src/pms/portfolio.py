@@ -108,10 +108,12 @@ class PortfolioManager:
         base_fraction = float(getattr(self.config, "wallet_risk_fraction", 1.0))
         leverage = int(getattr(self.config, "leverage", 3))
 
-        # Reduce sizing slightly when in >5% drawdown, and always keep >=10% fee/margin headroom
+        # Reserve 8% headroom on small wallets (<$25, so $5 @ 5x = $23 > $20 min notional)
+        # and 10% headroom on larger wallets so Binance never throws -2019 Margin is insufficient
         dd = self.current_drawdown_pct
         dd_scaler = 0.75 if dd >= 0.05 and (balance * base_fraction * leverage * 0.75) >= 22.0 else 1.0
-        eff_fraction = min(base_fraction * dd_scaler, 0.90)
+        max_cap = 0.92 if balance < 25.0 else 0.90
+        eff_fraction = min(base_fraction * dd_scaler, max_cap)
 
         margin = balance * eff_fraction
         notional = margin * leverage

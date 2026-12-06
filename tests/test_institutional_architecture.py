@@ -2,6 +2,7 @@ import unittest
 from datetime import datetime, timezone, timedelta
 from unittest.mock import MagicMock
 
+from config import get_config
 from config.base_config import BaseConfig
 from src.storage.database import TradingDatabase
 from src.pms.portfolio import PortfolioManager
@@ -101,6 +102,32 @@ class TestInstitutionalArchitecture(unittest.TestCase):
         self.assertAlmostEqual(engine.pms.current_balance, 100.0, places=2)
         self.assertAlmostEqual(engine.pms.current_drawdown_pct, 0.0, places=4)
         self.assertFalse(engine.risk_engine.halted)
+
+    def test_single_asset_usdt_extraction_with_5_usdt_and_5x_leverage(self):
+        from src.exchange import BinanceExchange
+        ex = BinanceExchange.__new__(BinanceExchange)
+        ex.client = MagicMock()
+        # Simulate Multi-Asset collateral ($100 total USD) while Single-Asset USDT is only $5.00
+        ex.client.futures_account.return_value = {
+            "multiAssetsMargin": False,
+            "totalMarginBalance": "100.00",
+            "availableBalance": "100.00",
+            "assets": [
+                {"asset": "BTC", "walletBalance": "0.001", "marginBalance": "95.00", "availableBalance": "95.00"},
+                {"asset": "USDT", "walletBalance": "5.00", "marginBalance": "5.00", "availableBalance": "5.00"},
+            ],
+        }
+        self.assertAlmostEqual(ex.get_balance("USDT"), 5.00, places=2)
+        self.assertAlmostEqual(ex.get_equity("USDT"), 5.00, places=2)
+
+        # Verify $5 @ 5x sizing yields ~$23 notional (> $20 Binance ETHUSDT MIN_NOTIONAL) with 8% buffer
+        cfg = get_config("prod")
+        cfg.leverage = 5
+        pms = PortfolioManager(cfg, initial_balance=5.0, db=self.db)
+        alloc = pms.compute_target_allocation(balance=5.0, price=1436.35, step_size=0.001)
+        self.assertAlmostEqual(alloc.quantity, 0.016, places=3)
+        self.assertGreater(alloc.notional_usdt, 20.0)
+        self.assertLess(alloc.notional_usdt, 25.0)
 
 
 if __name__ == "__main__":

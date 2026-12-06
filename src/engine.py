@@ -323,6 +323,10 @@ class SikanderEngine:
             )
             qty = alloc.quantity
             cool_rem = max(0.0, (self.cooldown_until_ms - micro.timestamp_ms) / 1000.0)
+            log.info(
+                f"[{self.symbol}] Sizing: Equity=${self.pms.current_balance:.2f} | FreeUSDT=${balance:.2f} | "
+                f"Lev={self.config.leverage}x | Notional=${alloc.notional_usdt:.2f} | Qty={qty}"
+            )
 
             risk_check = self.risk_engine.pre_trade_check(
                 symbol=self.symbol,

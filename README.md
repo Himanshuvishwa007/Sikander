@@ -57,8 +57,8 @@ Sikander/
 │   │   └── database.py             # TradingDatabase (portable single-file SQLite)
 │   ├── monitoring/
 │   │   └── logger.py               # Optional structured logging helper (deferred)
-│   ├── indicators.py               # O(1) causal indicator engine (VWAP, 20-bar BB, RSI, ADX, EMA20/50/200)
-│   ├── strategy.py                 # Adaptive Multi-Engine Quant Strategy (Bollinger + RSI + EMA) & Regime Exit
+│   ├── indicators.py               # O(1) causal indicator engine (VWAP, 20-bar BB, RSI, ADX, MFI, Stoch, EMA20/50/200)
+│   ├── strategy.py                 # Adaptive 6-Dimension Multi-Engine Quant Strategy & Regime Exit
 │   ├── ml_filter.py                # Optional Scikit-learn + XGBoost ML Meta-Filter
 │   ├── ml_signal.py                # Legacy directional ML signal module
 │   ├── exchange.py                 # Binance USDT-M Futures REST & AlgoOrder client
@@ -91,19 +91,22 @@ Sikander/
 
 ## 3. Adaptive Multi-Engine Quant Alpha, Regime-Shift Exit & Risk Parameters
 
-- **Adaptive Multi-Engine Quant Selector (`AdaptiveMultiRegimeStrategy`, zero 2h/8h lag)**:
-  - **Engine 1 — High-Volatility Bollinger Engine (`BollingerVolEngine` / `BB_VOL_ENGINE`)**: Activates in expanding volatility (`atr_ratio >= 1.15` or `bb_width_rank >= 0.65`), trading `20-bar` Bollinger extensions (`|bb_zscore| > 1.8`, `volume_ratio > 1.20`, `rsi < 38 / > 62`) with `ret_288_atr` and macro EMA slope crash-protection.
-  - **Engine 2 — Fast `5m` RSI Exhaustion Engine (`RSIExhaustionEngine` / `RSI_EXHAUST_ENGINE`)**: Captures consecutive `5m` exhaustion candles (`rsi < 34 / > 66`, `consec_bars <= -3 / >= 3`, wick rejection `> 0.18`) guarded by macro EMA slope (`ema_slow_slope_atr > -0.15 / < 0.15`).
+- **Adaptive 6-Dimension Multi-Engine Quant Selector (`AdaptiveMultiRegimeStrategy`, zero 2h/8h lag)**:
+  - **Engine 1 — High-Volatility Bollinger Engine (`BollingerVolEngine` / `BB_VOL_ENGINE`)**: Activates in expanding volatility (`atr_ratio >= 1.15` or `bb_width_rank >= 0.65`), trading `20-bar` Bollinger extensions (`|bb_zscore| > 1.8`, `volume_ratio > 1.18`, `rsi < 38.5 / > 61.5`) with `ret_288_atr` and macro EMA slope crash-protection.
+  - **Engine 2 — Fast `5m` RSI Exhaustion Engine (`RSIExhaustionEngine` / `RSI_EXHAUST_ENGINE`)**: Captures consecutive `5m` exhaustion candles (`rsi < 34 / > 66`, `consec_bars <= -3 / >= 3`, wick rejection `> 0.17`) guarded by macro EMA slope (`ema_slow_slope_atr > -0.15 / < 0.15`).
   - **Engine 3 — Fast EMA Adaptive Engine (`EMAAdaptiveEngine`)**:
-    - **`EMA_STRETCH_ENGINE`**: Fades fast `EMA(20)` vs `EMA(50)` overextensions (`|ema20_50_atr| > 1.5`, `|ema_fast_dist_atr| > 1.0`, reversal candle body, RSI).
-    - **`EMA_TREND_ENGINE` (Causally Shadow-Gated)**: Pullback continuation inside strong directional trends (`adx >= 30`, `|ret_48_atr| > 1.5`, `EMA20/50` alignment), enabled automatically only when its rolling 12-trade causal shadow tracker shows positive expectancy (`>= +0.15%`).
-  - **Behavior-Change Exit (`evaluate_regime_exit`)**: Automatically closes underwater directional trend trades after `16+` bars if macro slope and directional index reverse against the trade (`REGIME_SHIFT_EXIT`).
+    - **`EMA_STRETCH_ENGINE`**: Fades fast `EMA(20)` vs `EMA(50)` overextensions (`|ema20_50_atr| > 1.45`, `|ema_fast_dist_atr| > 0.95`, reversal candle body, RSI).
+    - **`EMA_TREND_ENGINE` (Causally Shadow-Gated)**: Pullback continuation inside strong directional trends (`adx >= 30`, `|ret_48_atr| > 1.5`, `EMA20/50` alignment), enabled automatically only when its rolling 12-trade causal shadow tracker shows positive expectancy (`>= +0.15%` over `>= 8` outcomes).
+  - **Engine 4 — Money Flow Index Volume Climax (`MFIClimaxEngine` / `MFI_CLIMAX_ENGINE`, Shadow-Gated)**: Volume-weighted `MFI(14)` exhaustion (`mfi < 25 / > 75`, `volume_ratio > 1.25`, `consec_bars >= 2`) gated by rolling shadow expectancy (`>= 0.0%` over `>= 5` outcomes).
+  - **Engine 5 — Stochastic `(14, 3)` Momentum Cross (`StochasticMomentumEngine` / `STOCH_REV_ENGINE`, Shadow-Gated)**: Fast `%K/%D` oversold/overbought reversal cross (`stoch_k < 20 / > 80`) gated by rolling shadow expectancy (`>= 0.0%` over `>= 5` outcomes).
+  - **Engine 6 — `8h` Liquidity Climax (`VOL_EXH_ENGINE`, Shadow-Gated)**: Fades extreme `pos_8h` volume spikes (`volume_ratio > 1.45`, `range_atr > 1.10`) gated by rolling shadow expectancy (`>= 0.0%` over `>= 5` outcomes).
+  - **Behavior-Change & Horizon Exits**: Automatically closes underwater directional trend trades after `16+` bars on macro slope + DI flip (`REGIME_SHIFT_EXIT`), and exits stagnant positions after `48` bars (`4h` `HORIZON_EXIT`) in both live execution and backtesting.
 - **ML Meta-Filter (`MLMetaFilter`, Optional)**:
   - Toggleable via `USE_ML_FILTER=true|false` (`false` by default; retrained on Adaptive Multi-Engine setups so both Quant-Only and Quant+ML work cleanly).
 - **Independent Risk Management (`IndependentRiskEngine`)**:
   - Hard Take Profit: **`+1.4%`** | Hard Stop Loss: **`-0.9%`** (`1.56:1 R:R`)
   - Trailing Stop: Disabled by default (`ENABLE_TRAILING_STOP=false`) so `+1.4%` TP winners are not choked prematurely (optional 2-stage break-even/profit-lock available via config).
-  - Post-Loss Cooldown: **`4` candles (20m)** after a losing trade, `1` candle (`5m`) after wins.
+  - Post-Loss Cooldown: **`1` candle (`5m`)** after exits (`48`-bar max hold) to maximize responsive trade frequency.
   - Hard Pre-Trade Vetoes: Max Drawdown Halt (`15%`, sticky), Daily Loss Halt (`12%`, auto-resets at UTC midnight), Leverage Cap (`10x`), Min/Max Notional checks.
 
 ---

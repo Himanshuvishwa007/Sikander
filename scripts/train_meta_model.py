@@ -146,7 +146,8 @@ def extract_meta_dataset(candle_files: List[str], config: BaseConfig) -> pd.Data
                 continue
 
             feat["side_code"] = 1.0 if sig == "BUY" else 0.0
-            net_ret = simulate_setup_outcome(candles, i, sig, config, fee_rt=0.0008, horizon_candles=96)
+            horizon = int(getattr(config, "max_hold_candles", 48))
+            net_ret = simulate_setup_outcome(candles, i, sig, config, fee_rt=0.0008, horizon_candles=horizon)
             feat["net_ret"] = net_ret
             feat["target"] = 1 if net_ret > 0.0002 else 0
             feat["candle_idx"] = i

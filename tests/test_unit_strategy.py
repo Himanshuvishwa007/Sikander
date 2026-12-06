@@ -6,6 +6,8 @@ from src.strategy import (
     BollingerVolEngine,
     RSIExhaustionEngine,
     EMAAdaptiveEngine,
+    MFIClimaxEngine,
+    StochasticMomentumEngine,
     MarketRegime,
     TradeTargets,
 )
@@ -76,6 +78,7 @@ class TestUnitStrategy(unittest.TestCase):
             rsi=30.0, adx=22.0, atr=4.0, ema=2000.0, ema_fast=1992.0, ema_mid=1999.0,
             bb_mid=2000.0, bb_upper=2016.0, bb_lower=1984.0, bb_zscore=-2.1,
             bb_width_rank=0.80, ema20_50_atr=-1.75, ema50_slope_atr=0.0,
+            stoch_k=16.0, stoch_d=14.0, mfi=20.0,
             candle_count=120, alpha_features=base_feats,
         )
         # In high-volatility expansion (atr_ratio=1.30, bb_z=-2.1), BollingerVolEngine wins priority
@@ -83,10 +86,12 @@ class TestUnitStrategy(unittest.TestCase):
         self.assertEqual(sig, "BUY")
         self.assertEqual(self.strat.last_setup_name, "BB_VOL_ENGINE")
 
-        # Verify individual engine classes can evaluate directly
+        # Verify all individual indicator engine classes can evaluate directly
         self.assertEqual(BollingerVolEngine(self.cfg).evaluate_signal(1980.0, vals), "BUY")
         self.assertEqual(RSIExhaustionEngine(self.cfg).evaluate_signal(1980.0, vals), "BUY")
         self.assertEqual(EMAAdaptiveEngine(self.cfg).evaluate_stretch(vals), "BUY")
+        self.assertEqual(MFIClimaxEngine(self.cfg).evaluate_signal(1980.0, vals), "BUY")
+        self.assertEqual(StochasticMomentumEngine(self.cfg).evaluate_signal(1980.0, vals), "BUY")
 
 
 if __name__ == "__main__":

@@ -555,6 +555,14 @@ class SikanderEngine:
                 self.exit_position_on_regime_shift(close_price=close, reason=regime_exit_reason)
                 return
 
+            max_hold = int(getattr(self.config, "max_hold_candles", 48))
+            if max_hold > 0 and self.bars_in_trade >= max_hold:
+                self.exit_position_on_regime_shift(
+                    close_price=close,
+                    reason=f"HORIZON_EXIT ({self.bars_in_trade} bars >= {max_hold})",
+                )
+                return
+
         if alpha_sig.signal:
             log.info(
                 f"[{self.symbol}] *** TRIGGER {alpha_sig.signal} | Setup={alpha_sig.quant_setup} | "

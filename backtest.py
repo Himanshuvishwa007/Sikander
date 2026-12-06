@@ -30,17 +30,19 @@ def run_simulation(
     ml_filter: Optional[MLMetaFilter] = None,
     fee_rt: float = 0.0008,
     eval_start_idx: int = 300,
-    max_hold_bars: int = 96,
+    max_hold_bars: Optional[int] = None,
     strategy_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Executes a realistic candle-by-candle simulation with 100% live parity:
-      - Multi-dimensional Quant setups (TrendRallyPullback + VolumeExhaustionFade)
+      - Multi-dimensional Quant setups (Bollinger, RSI, EMA, MFI, Stochastic, VolumeExhaustion)
       - Optional ML Meta-Filter gating
-      - Risk Engine TP +1.4% / SL -0.9% + 2-stage trailing protection
+      - Risk Engine TP +1.4% / SL -0.9% + 48-bar (4h) horizon time-stop
       - Behavior-change Regime-Shift Exit on trend trades
       - Post-loss cooldown (loss_cooldown_candles) and Binance 0.08% round-trip fees
     """
+    if max_hold_bars is None:
+        max_hold_bars = int(getattr(config, "max_hold_candles", 48))
     if strategy_type == "legacy":
         use_ml = False
     if use_ml is None:

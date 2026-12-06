@@ -54,7 +54,8 @@ class BaseConfig:
     sl_pct: float = 0.009
     tp_pct_min: float = 0.014
     cooldown_candles: int = 1
-    loss_cooldown_candles: int = 4
+    loss_cooldown_candles: int = 1
+    max_hold_candles: int = 48
     enable_trailing_stop: bool = False
     breakeven_trigger_pct: float = 0.011
     breakeven_buffer_pct: float = 0.0012

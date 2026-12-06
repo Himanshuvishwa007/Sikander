@@ -389,7 +389,7 @@ class BollingerVolEngine(BaseStrategy):
         if not indicators.is_alpha_ready or indicators.bb_zscore is None:
             return None
         f = indicators.to_alpha_feature_dict()
-        if f.get("atr_pct", 0.0) < 0.0010:
+        if f.get("atr_pct", 0.0) < 0.00095:
             return None
         bb_rank = indicators.bb_width_rank if indicators.bb_width_rank is not None else 0.5
         if not (f.get("atr_ratio", 1.0) >= 1.15 or bb_rank >= 0.65):
@@ -399,9 +399,9 @@ class BollingerVolEngine(BaseStrategy):
         vol_r = f.get("volume_ratio", 0.0)
         r288 = f.get("ret_288_atr", 0.0)
         slope = f.get("ema_slow_slope_atr", 0.0)
-        if bb_z < -1.8 and rsi < 38.0 and vol_r > 1.20 and r288 > -5.0 and slope > -0.35:
+        if bb_z < -1.8 and rsi < 38.5 and vol_r > 1.18 and r288 > -5.0 and slope > -0.35:
             return "BUY"
-        if bb_z > 1.8 and rsi > 62.0 and vol_r > 1.20 and r288 < 5.0 and slope < 0.35:
+        if bb_z > 1.8 and rsi > 61.5 and vol_r > 1.18 and r288 < 5.0 and slope < 0.35:
             return "SELL"
         return None
 
@@ -417,14 +417,14 @@ class RSIExhaustionEngine(BaseStrategy):
         if not indicators.is_alpha_ready:
             return None
         f = indicators.to_alpha_feature_dict()
-        if f.get("atr_pct", 0.0) < 0.0010:
+        if f.get("atr_pct", 0.0) < 0.00095:
             return None
         rsi = f.get("rsi", 50.0)
         consec = f.get("consec_bars", 0.0)
         slope = f.get("ema_slow_slope_atr", 0.0)
-        if rsi < 34.0 and consec <= -3.0 and f.get("lower_wick", 0.0) > 0.18 and slope > -0.15:
+        if rsi < 34.0 and consec <= -3.0 and f.get("lower_wick", 0.0) > 0.17 and slope > -0.15:
             return "BUY"
-        if rsi > 66.0 and consec >= 3.0 and f.get("upper_wick", 0.0) > 0.18 and slope < 0.15:
+        if rsi > 66.0 and consec >= 3.0 and f.get("upper_wick", 0.0) > 0.17 and slope < 0.15:
             return "SELL"
         return None
 
@@ -441,16 +441,16 @@ class EMAAdaptiveEngine(BaseStrategy):
         if not indicators.is_alpha_ready or indicators.ema20_50_atr is None:
             return None
         f = indicators.to_alpha_feature_dict()
-        if f.get("atr_pct", 0.0) < 0.0010:
+        if f.get("atr_pct", 0.0) < 0.00095:
             return None
         e20_50 = indicators.ema20_50_atr
         e_fast_d = f.get("ema_fast_dist_atr", 0.0)
         body = f.get("body_ratio", 0.0)
         rsi = f.get("rsi", 50.0)
         slope = f.get("ema_slow_slope_atr", 0.0)
-        if e20_50 < -1.5 and e_fast_d < -1.0 and body > 0.15 and rsi < 38.0 and slope > -0.35:
+        if e20_50 < -1.45 and e_fast_d < -0.95 and body > 0.14 and rsi < 38.5 and slope > -0.35:
             return "BUY"
-        if e20_50 > 1.5 and e_fast_d > 1.0 and body < -0.15 and rsi > 62.0 and slope < 0.35:
+        if e20_50 > 1.45 and e_fast_d > 0.95 and body < -0.14 and rsi > 61.5 and slope < 0.35:
             return "SELL"
         return None
 
@@ -458,7 +458,7 @@ class EMAAdaptiveEngine(BaseStrategy):
         if not indicators.is_alpha_ready or indicators.ema20_50_atr is None:
             return None
         f = indicators.to_alpha_feature_dict()
-        if f.get("atr_pct", 0.0) < 0.0010 or f.get("adx", 0.0) < 30.0:
+        if f.get("atr_pct", 0.0) < 0.00095 or f.get("adx", 0.0) < 30.0:
             return None
         r48 = f.get("ret_48_atr", 0.0)
         slope = f.get("ema_slow_slope_atr", 0.0)
@@ -476,18 +476,69 @@ class EMAAdaptiveEngine(BaseStrategy):
         return self.evaluate_stretch(indicators) or self.evaluate_trend_pullback(indicators)
 
 
+class MFIClimaxEngine(BaseStrategy):
+    """
+    Engine 4: Money Flow Index (MFI 14) Volume Climax Engine (MFI_CLIMAX_ENGINE).
+    Detects volume-weighted capital exhaustion (MFI < 25 / > 75 with volume expansion),
+    causally gated by rolling shadow outcome reliability.
+    """
+
+    def evaluate_signal(self, close: float, indicators: IndicatorValues, open_price: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None, volume: Optional[float] = None) -> Optional[str]:
+        if not indicators.is_alpha_ready or indicators.mfi is None:
+            return None
+        f = indicators.to_alpha_feature_dict()
+        if f.get("atr_pct", 0.0) < 0.00095:
+            return None
+        mfi = indicators.mfi
+        vol_r = f.get("volume_ratio", 0.0)
+        consec = f.get("consec_bars", 0.0)
+        r288 = f.get("ret_288_atr", 0.0)
+        slope = f.get("ema_slow_slope_atr", 0.0)
+        if mfi < 25.0 and vol_r > 1.25 and consec <= -2.0 and r288 > -4.5 and slope > -0.15:
+            return "BUY"
+        if mfi > 75.0 and vol_r > 1.25 and consec >= 2.0 and r288 < 4.5 and slope < 0.15:
+            return "SELL"
+        return None
+
+
+class StochasticMomentumEngine(BaseStrategy):
+    """
+    Engine 5: Stochastic (14, 3) Momentum Reversal Engine (STOCH_REV_ENGINE).
+    Captures fast 5m %K/%D oversold/overbought momentum crosses inside bounded regimes,
+    causally gated by rolling shadow outcome reliability.
+    """
+
+    def evaluate_signal(self, close: float, indicators: IndicatorValues, open_price: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None, volume: Optional[float] = None) -> Optional[str]:
+        if not indicators.is_alpha_ready or indicators.stoch_k is None or indicators.stoch_d is None:
+            return None
+        f = indicators.to_alpha_feature_dict()
+        if f.get("atr_pct", 0.0) < 0.00095:
+            return None
+        sk, sd = indicators.stoch_k, indicators.stoch_d
+        rsi = f.get("rsi", 50.0)
+        r288 = f.get("ret_288_atr", 0.0)
+        slope = f.get("ema_slow_slope_atr", 0.0)
+        if sk < 20.0 and sk > sd and rsi < 38.0 and r288 > -4.5 and slope > -0.10:
+            return "BUY"
+        if sk > 80.0 and sk < sd and rsi > 62.0 and r288 < 4.5 and slope < 0.10:
+            return "SELL"
+        return None
+
+
 class AdaptiveMultiRegimeStrategy(BaseStrategy):
     """
-    Adaptive Multi-Engine Quant Selector + Optional ML Meta-Filter.
-    Dynamically chooses between fast 5m specialized engines based on live market regime
-    and causal rolling shadow outcome reliability:
-      1. BollingerVolEngine  (BB_VOL_ENGINE)     — Best in high-volatility expansions
-      2. RSIExhaustionEngine (RSI_EXHAUST_ENGINE) — Fast 5m exhaustion reversals
-      3. EMAAdaptiveEngine   (EMA_STRETCH_ENGINE / shadow-gated EMA_TREND_ENGINE)
+    Adaptive 6-Dimension Multi-Engine Quant Selector + Optional ML Meta-Filter.
+    Dynamically evaluates specialized 5m engines and gates secondary dimensions
+    causally by rolling shadow expectancy:
+      1. BollingerVolEngine       (BB_VOL_ENGINE)     — High-volatility BB stretch
+      2. RSIExhaustionEngine      (RSI_EXHAUST_ENGINE) — 5m candle exhaustion reversal
+      3. EMAAdaptiveEngine        (EMA_STRETCH_ENGINE / shadow-gated EMA_TREND_ENGINE)
+      4. MFIClimaxEngine          (MFI_CLIMAX_ENGINE) — Shadow-gated volume-weighted MFI
+      5. StochasticMomentumEngine (STOCH_REV_ENGINE)  — Shadow-gated Stoch %K/%D cross
+      6. VolumeExhaustionStrategy (VOL_EXH_ENGINE)    — Shadow-gated 8h liquidity climax
     """
     SHADOW_WINDOW = 12
     SHADOW_FEE_RT = 0.0008
-    SHADOW_MAX_HOLD = 96
 
     def __init__(self, config: Any, ml_filter: Optional[Any] = None):
         super().__init__(config)
@@ -499,6 +550,8 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
         self.bollinger_engine = BollingerVolEngine(config)
         self.rsi_engine = RSIExhaustionEngine(config)
         self.ema_engine = EMAAdaptiveEngine(config)
+        self.mfi_engine = MFIClimaxEngine(config)
+        self.stoch_engine = StochasticMomentumEngine(config)
         self.ml_filter = ml_filter
         self.last_active_regime: Optional[MarketRegime] = None
         self.last_setup_name: str = "NONE"
@@ -525,8 +578,7 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
 
     def _update_shadow_trackers(self, high: float, low: float, close: float) -> None:
         """Resolves open causal shadow positions bar-by-bar using Risk Engine TP/SL."""
-        tp_pct = float(getattr(self.config, "tp_pct_min", 0.014))
-        sl_pct = float(getattr(self.config, "sl_pct", 0.009))
+        max_hold = int(getattr(self.config, "max_hold_candles", 48))
         for eng_name in list(self._shadow_open.keys()):
             so = self._shadow_open[eng_name]
             if so is None:
@@ -544,7 +596,7 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
                     s_exit = s_sl
                 elif low <= s_tp:
                     s_exit = s_tp
-            if s_exit is None and s_bh >= self.SHADOW_MAX_HOLD:
+            if s_exit is None and max_hold > 0 and s_bh >= max_hold:
                 s_exit = close
             if s_exit is not None:
                 gross = (s_exit - s_entry) / s_entry if s_side == "BUY" else (s_entry - s_exit) / s_entry
@@ -563,6 +615,20 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
         s_sl = close * (1.0 - sl_pct) if side == "BUY" else close * (1.0 + sl_pct)
         self._shadow_open[eng_name] = (side, close, s_tp, s_sl, 0)
 
+    def _evaluate_volume_climax(self, indicators: IndicatorValues) -> Optional[str]:
+        if not indicators.is_alpha_ready:
+            return None
+        f = indicators.to_alpha_feature_dict()
+        if f.get("atr_pct", 0.0) < 0.00095:
+            return None
+        slope = f.get("ema_slow_slope_atr", 0.0)
+        if f.get("volume_ratio", 0.0) > 1.45 and f.get("range_atr", 0.0) > 1.10:
+            if f.get("pos_8h", 0.5) < 0.15 and f.get("rsi", 50.0) < 38.0 and slope > -0.20:
+                return "BUY"
+            if f.get("pos_8h", 0.5) > 0.85 and f.get("rsi", 50.0) > 62.0 and slope < 0.20:
+                return "SELL"
+        return None
+
     def evaluate_quant_candidate(
         self,
         close: float,
@@ -573,9 +639,9 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
         volume: Optional[float] = None,
     ) -> Optional[str]:
         """
-        Evaluates all fast 5m specialized indicator engines (Bollinger, RSI, EMA Stretch/Trend),
-        tracks causal shadow reliability, and dynamically selects the highest-scoring engine
-        matched to current market behavior.
+        Evaluates all 6 specialized 5m indicator dimensions (Bollinger, RSI, EMA, MFI,
+        Stochastic, VolumeExhaustion), tracks causal shadow reliability, and picks
+        the highest-scoring setup matched to current market behavior.
         """
         regime = self.detect_regime(indicators)
         self.last_active_regime = regime
@@ -602,22 +668,41 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
 
         sig_rsi = self.rsi_engine.evaluate_signal(close, indicators, open_price, high, low, volume)
         if sig_rsi:
-            candidates.append(("RSI_EXHAUST_ENGINE", sig_rsi, 1.20 if not is_highvol else 0.80))
+            candidates.append(("RSI_EXHAUST_ENGINE", sig_rsi, 1.25 if not is_highvol else 0.90))
 
         sig_bb = self.bollinger_engine.evaluate_signal(close, indicators, open_price, high, low, volume)
         if sig_bb:
-            candidates.append(("BB_VOL_ENGINE", sig_bb, 1.30))
+            candidates.append(("BB_VOL_ENGINE", sig_bb, 1.32))
 
         sig_ema_st = self.ema_engine.evaluate_stretch(indicators)
         if sig_ema_st:
-            candidates.append(("EMA_STRETCH_ENGINE", sig_ema_st, 1.10))
+            candidates.append(("EMA_STRETCH_ENGINE", sig_ema_st, 1.15))
 
         sig_ema_tr = self.ema_engine.evaluate_trend_pullback(indicators)
         if sig_ema_tr:
             candidates.append(("EMA_TREND_ENGINE", sig_ema_tr, 1.40))
 
+        sig_mfi = self.mfi_engine.evaluate_signal(close, indicators, open_price, high, low, volume)
+        if sig_mfi:
+            candidates.append(("MFI_CLIMAX_ENGINE", sig_mfi, 1.22))
+
+        sig_stoch = self.stoch_engine.evaluate_signal(close, indicators, open_price, high, low, volume)
+        if sig_stoch:
+            candidates.append(("STOCH_REV_ENGINE", sig_stoch, 1.12))
+
+        sig_volexh = self._evaluate_volume_climax(indicators)
+        if sig_volexh:
+            candidates.append(("VOL_EXH_ENGINE", sig_volexh, 1.24))
+
         for cname, cside, _ in candidates:
             self._open_shadow_signal(cname, cside, close)
+
+        shadow_gates = {
+            "EMA_TREND_ENGINE": (8, 0.15),
+            "MFI_CLIMAX_ENGINE": (5, 0.0),
+            "STOCH_REV_ENGINE": (5, 0.0),
+            "VOL_EXH_ENGINE": (5, 0.0),
+        }
 
         best_name: Optional[str] = None
         best_side: Optional[str] = None
@@ -625,9 +710,9 @@ class AdaptiveMultiRegimeStrategy(BaseStrategy):
 
         for cname, cside, base_prio in candidates:
             hist = self._shadow_hist.get(cname)
-            # Gate directional trend continuation strictly by causal rolling reliability
-            if cname == "EMA_TREND_ENGINE":
-                if not hist or len(hist) < 8 or (sum(hist) / len(hist)) < 0.15:
+            if cname in shadow_gates:
+                req_n, req_avg = shadow_gates[cname]
+                if not hist or len(hist) < req_n or (sum(hist) / len(hist)) < req_avg:
                     continue
             sh_bonus = ((sum(hist) / len(hist)) * 0.5) if (hist and len(hist) >= 4) else 0.0
             score = base_prio + sh_bonus

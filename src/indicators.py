@@ -58,6 +58,9 @@ class IndicatorValues:
     bb_width_rank: Optional[float] = None
     ema20_50_atr: Optional[float] = None
     ema50_slope_atr: Optional[float] = None
+    stoch_k: Optional[float] = None
+    stoch_d: Optional[float] = None
+    mfi: Optional[float] = None
     candle_count: int = 0
     alpha_features: Dict[str, float] = field(default_factory=dict)
 
@@ -153,6 +156,12 @@ class IndicatorTracker:
         self.vol_queue: deque = deque(maxlen=20)
         self.bb_queue: deque = deque(maxlen=20)
         self.bb_width_hist: deque = deque(maxlen=96)
+        self.stoch_high_q: deque = deque(maxlen=14)
+        self.stoch_low_q: deque = deque(maxlen=14)
+        self.stoch_k_q: deque = deque(maxlen=3)
+        self.mfi_pos_q: deque = deque(maxlen=14)
+        self.mfi_neg_q: deque = deque(maxlen=14)
+        self.prev_tp: Optional[float] = None
         self.ema_fast_history: deque = deque(maxlen=7)
         self.ema_mid_history: deque = deque(maxlen=7)
         self.ema_history: deque = deque(maxlen=ema_slope_lookback + 1)
@@ -353,6 +362,39 @@ class IndicatorTracker:
         self.bb_width_hist.append(bb_width_pct)
         bb_width_rank = sum(1 for x in self.bb_width_hist if x <= bb_width_pct) / len(self.bb_width_hist)
 
+        # O(1) Stochastic (14, 3) & Money Flow Index (14)
+        self.stoch_high_q.append(high)
+        self.stoch_low_q.append(low)
+        hh14 = max(self.stoch_high_q)
+        ll14 = min(self.stoch_low_q)
+        stoch_k = 100.0 * (close - ll14) / max(hh14 - ll14, 1e-9)
+        self.stoch_k_q.append(stoch_k)
+        stoch_d = sum(self.stoch_k_q) / len(self.stoch_k_q)
+
+        tp_price = (high + low + close) / 3.0
+        raw_mf = tp_price * volume
+        if self.prev_tp is not None:
+            if tp_price > self.prev_tp:
+                self.mfi_pos_q.append(raw_mf)
+                self.mfi_neg_q.append(0.0)
+            elif tp_price < self.prev_tp:
+                self.mfi_pos_q.append(0.0)
+                self.mfi_neg_q.append(raw_mf)
+            else:
+                self.mfi_pos_q.append(0.0)
+                self.mfi_neg_q.append(0.0)
+        self.prev_tp = tp_price
+        mfi = 50.0
+        if len(self.mfi_pos_q) == 14:
+            pos_mf = sum(self.mfi_pos_q)
+            neg_mf = sum(self.mfi_neg_q)
+            if neg_mf == 0:
+                mfi = 100.0
+            elif pos_mf == 0:
+                mfi = 0.0
+            else:
+                mfi = 100.0 - (100.0 / (1.0 + (pos_mf / neg_mf)))
+
         self.ema_fast_history.append(self.ema_fast)
         self.ema_mid_history.append(self.ema_mid)
         self.ema_history.append(self.ema)
@@ -441,6 +483,9 @@ class IndicatorTracker:
             bb_width_rank=bb_width_rank,
             ema20_50_atr=ema20_50_atr,
             ema50_slope_atr=ema50_slope_atr,
+            stoch_k=stoch_k,
+            stoch_d=stoch_d,
+            mfi=mfi,
             candle_count=self.candle_count,
             alpha_features=alpha_feats
         )

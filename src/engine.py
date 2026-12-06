@@ -112,6 +112,7 @@ class SikanderEngine:
         self.tp_algo_id: Optional[str] = None
         self.cooldown_until_ms: int = 0
         self.cooldown: int = 0
+        self._last_halt_log_ts: float = 0.0
 
         self._trade_lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -185,6 +186,14 @@ class SikanderEngine:
             if exit_reason:
                 self.close_active_position(exit_price=micro.mid_price, reason=exit_reason)
                 return None
+            return None
+
+        # 1.5 Skip new signal evaluation when circuit breaker has already halted trading (throttle log to 60s)
+        if self.risk_engine.halted:
+            now_s = time.time()
+            if now_s - self._last_halt_log_ts >= 60.0:
+                self._last_halt_log_ts = now_s
+                log.warning(f"[{self.symbol}] Trading halted ({self.risk_engine.halt_code}): {self.risk_engine.halt_reason}")
             return None
 
         # 2. Alpha Candidates -> LightGBM Calibration -> Signal Arbitration
@@ -262,6 +271,26 @@ class SikanderEngine:
         self.metrics.set_gauge("last_eval_latency_ms", (time.perf_counter() - t0) * 1000.0)
         return decision
 
+    def _sync_equity_and_free_margin(self) -> float:
+        """
+        Syncs PMS drawdown against true account equity (totalMarginBalance, not free margin),
+        and returns usable balance for sizing. In paper mode, keeps simulated PMS balance isolated.
+        """
+        trading_mode = str(getattr(self.config, "trading_mode", "paper")).lower()
+        if trading_mode == "paper":
+            return self.pms.current_balance
+
+        free_bal = self.exchange.get_balance()
+        eq_val = None
+        if hasattr(self.exchange, "get_equity"):
+            candidate = self.exchange.get_equity()
+            if isinstance(candidate, (int, float)) and not isinstance(candidate, bool) and candidate > 0:
+                eq_val = float(candidate)
+        equity_for_pms = eq_val if eq_val is not None else free_bal
+        if isinstance(equity_for_pms, (int, float)) and equity_for_pms > 0:
+            self.pms.sync_balance(equity_for_pms)
+        return float(free_bal) if isinstance(free_bal, (int, float)) and free_bal > 0 else self.pms.current_balance
+
     def execute_decision(self, decision: ArbitratedDecision, micro: MicrostructureFeatures) -> None:
         """Executes an arbitrated signal through PMS sizing, Pre-Trade Risk, Hybrid EMS, and OMS."""
         if not decision.approved or not decision.side:
@@ -275,8 +304,7 @@ class SikanderEngine:
                 self.in_trade = True
                 return
 
-            balance = self.exchange.get_balance()
-            self.pms.sync_balance(balance)
+            balance = self._sync_equity_and_free_margin()
 
             bb = self.market_data.book.best_bid
             ba = self.market_data.book.best_ask
@@ -486,10 +514,10 @@ class SikanderEngine:
 
     def run(self) -> None:
         log.info(f"[{self.symbol}] Initializing leverage={self.config.leverage}x (Event-Driven Microstructure)...")
-        self.exchange.set_leverage(symbol=self.symbol, leverage=self.config.leverage)
-        live_bal = self.exchange.get_balance()
-        if live_bal and live_bal > 0:
-            self.pms.sync_balance(live_bal)
+        trading_mode = str(getattr(self.config, "trading_mode", "paper")).lower()
+        if trading_mode in ("live", "testnet"):
+            self.exchange.set_leverage(symbol=self.symbol, leverage=self.config.leverage)
+            self._sync_equity_and_free_margin()
         self.preload_data()
 
         monitor_thread = threading.Thread(target=self.position_monitor, name=f"monitor-{self.symbol}", daemon=True)

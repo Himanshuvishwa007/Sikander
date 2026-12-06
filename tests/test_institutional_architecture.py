@@ -79,6 +79,29 @@ class TestInstitutionalArchitecture(unittest.TestCase):
         self.risk.reset_daily_halt()
         self.assertFalse(self.risk.halted)
 
+    def test_locked_margin_low_available_balance_does_not_trigger_false_95pct_drawdown(self):
+        from config import get_config
+        from src.engine import SikanderEngine
+        from src.ml.lgbm_engine import LightGBMMetaEngine
+
+        prod_cfg = get_config("prod")
+        self.mock_ex.get_symbol_filters.return_value = {"step": 0.001, "tick": 0.01, "min_notional": 5.0}
+        self.mock_ex.get_equity.return_value = 100.0
+        self.mock_ex.get_balance.return_value = 5.01  # Free margin drops 94.99% due to locked orders/margin
+
+        engine = SikanderEngine(
+            symbol="ETHUSDT",
+            config=prod_cfg,
+            exchange=self.mock_ex,
+            ml_engine=LightGBMMetaEngine(model_path="models/non_existent_lgbm.joblib"),
+            db=self.db,
+        )
+        usable = engine._sync_equity_and_free_margin()
+        self.assertAlmostEqual(usable, 5.01, places=2)
+        self.assertAlmostEqual(engine.pms.current_balance, 100.0, places=2)
+        self.assertAlmostEqual(engine.pms.current_drawdown_pct, 0.0, places=4)
+        self.assertFalse(engine.risk_engine.halted)
+
 
 if __name__ == "__main__":
     unittest.main()

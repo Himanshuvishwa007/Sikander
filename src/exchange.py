@@ -133,12 +133,28 @@ class BinanceExchange:
             raise
 
     def get_balance(self) -> float:
-        """Returns available USDT balance from futures account."""
+        """Returns available (free) USDT margin balance from futures account."""
         try:
             acc = self.client.futures_account()
             return float(acc.get("availableBalance", 0.0))
         except Exception as e:
-            log.error(f"Failed to fetch account balance: {e}")
+            log.error(f"Failed to fetch available balance: {e}")
+            return 0.0
+
+    def get_equity(self) -> float:
+        """
+        Returns total futures account equity (totalMarginBalance = wallet + unrealized PnL)
+        so locked margin from open orders/positions never triggers false drawdown halts.
+        """
+        try:
+            acc = self.client.futures_account()
+            for key in ("totalMarginBalance", "totalWalletBalance", "availableBalance"):
+                val = acc.get(key)
+                if val is not None and float(val) > 0:
+                    return float(val)
+            return 0.0
+        except Exception as e:
+            log.error(f"Failed to fetch account equity: {e}")
             return 0.0
 
     def get_position(self, symbol: str) -> Optional[float]:

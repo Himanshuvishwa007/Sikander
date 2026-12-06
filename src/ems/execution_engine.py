@@ -1,8 +1,13 @@
 """
-Execution Management System (EMS) — Binance USDT-M Futures Execution Adapter.
-Decouples order routing, precision rounding, and conditional algo dispatch from the OMS and Strategy.
+Execution Management System (EMS) — Binance USDT-M Futures Hybrid Adapter.
+Supports Hybrid Edge-Gated Execution:
+  1. MAKER_GTX: Post-Only LIMIT (timeInForce="GTX") pegged at passive best bid/ask,
+     cancelling unfilled remainder after `gtx_timeout_ms`.
+  2. TAKER_MARKET: Aggressive MARKET execution when arbitrated net edge clears spread+taker fees.
+  3. Reduce-Only exits and conditional SL/TP algo brackets.
 """
 
+import time
 import logging
 from typing import Dict, Any, Optional, List
 from src.exchange import BinanceExchange
@@ -13,7 +18,7 @@ log = logging.getLogger("Sikander.EMS")
 
 class BinanceExecutionEngine:
     """
-    Institutional Execution Engine (EMS) handling smart order dispatch to Binance Futures.
+    Institutional Execution Engine (EMS) handling Hybrid GTX/Market routing to Binance Futures.
     """
 
     def __init__(self, exchange: BinanceExchange, oms: OrderManager):
@@ -26,17 +31,153 @@ class BinanceExecutionEngine:
     def submit_market_entry(self, symbol: str, side: str, qty: float, ref_price: float) -> ManagedOrder:
         """Creates OMS order, dispatches MARKET order to Binance, and updates state."""
         order = self.oms.create_order(
-            symbol=symbol, side=side, order_type="MARKET", quantity=qty, price=ref_price
+            symbol=symbol, side=side, order_type="MARKET", quantity=qty, price=ref_price, time_in_force="IOC"
         )
         self.oms.transition(order.client_order_id, OrderStatus.SUBMITTED)
         try:
             resp = self.exchange.create_market_order(symbol=symbol, side=side, qty=qty)
             ex_id = str(resp.get("orderId", "")) if isinstance(resp, dict) else ""
-            self.oms.transition(order.client_order_id, OrderStatus.FILLED, exchange_order_id=ex_id)
+            avg_p = float(resp.get("avgPrice", ref_price) or ref_price) if isinstance(resp, dict) else ref_price
+            exec_q = float(resp.get("executedQty", qty) or qty) if isinstance(resp, dict) else qty
+            self.oms.transition(
+                order.client_order_id,
+                OrderStatus.FILLED,
+                exchange_order_id=ex_id,
+                fill_price=avg_p,
+                filled_qty=exec_q,
+            )
             return order
         except Exception as e:
             self.oms.transition(order.client_order_id, OrderStatus.REJECTED)
             log.error(f"[EMS] Market entry rejected for {symbol} ({side} {qty}): {e}")
+            raise
+
+    def submit_hybrid_entry(
+        self,
+        symbol: str,
+        side: str,
+        qty: float,
+        limit_price: float,
+        execution_mode: str = "MAKER_GTX",
+        timeout_ms: int = 1500,
+    ) -> ManagedOrder:
+        """
+        Routes either Post-Only GTX limit order (default maker) or MARKET taker order.
+        For GTX, polls exchange status briefly up to `timeout_ms` and cancels unfilled remainders.
+        """
+        if execution_mode == "TAKER_MARKET":
+            return self.submit_market_entry(symbol=symbol, side=side, qty=qty, ref_price=limit_price)
+
+        order = self.oms.create_order(
+            symbol=symbol,
+            side=side,
+            order_type="LIMIT_GTX",
+            quantity=qty,
+            price=limit_price,
+            time_in_force="GTX",
+        )
+        self.oms.transition(order.client_order_id, OrderStatus.SUBMITTED)
+
+        try:
+            resp = self.exchange.create_limit_order(
+                symbol=symbol, side=side, qty=qty, price=limit_price, time_in_force="GTX"
+            )
+            ex_id = str(resp.get("orderId", "")) if isinstance(resp, dict) else ""
+            status_str = str(resp.get("status", "NEW")).upper() if isinstance(resp, dict) else "NEW"
+            exec_q = float(resp.get("executedQty", 0.0) or 0.0) if isinstance(resp, dict) else 0.0
+            avg_p = float(resp.get("avgPrice", limit_price) or limit_price) if isinstance(resp, dict) else limit_price
+
+            if status_str == "FILLED":
+                self.oms.transition(
+                    order.client_order_id,
+                    OrderStatus.FILLED,
+                    exchange_order_id=ex_id,
+                    fill_price=avg_p,
+                    filled_qty=exec_q or qty,
+                )
+                return order
+
+            if status_str == "EXPIRED":
+                # Post-Only GTX crossed book and exchange rejected maker placement
+                self.oms.transition(order.client_order_id, OrderStatus.EXPIRED, exchange_order_id=ex_id)
+                return order
+
+            self.oms.transition(order.client_order_id, OrderStatus.OPEN, exchange_order_id=ex_id, filled_qty=exec_q)
+
+            # Poll briefly up to timeout_ms for maker fill
+            deadline = time.time() + (timeout_ms / 1000.0)
+            while ex_id and time.time() < deadline:
+                time.sleep(min(0.15, max(0.02, deadline - time.time())))
+                try:
+                    st = self.exchange.get_order_status(symbol, ex_id)
+                    if isinstance(st, dict):
+                        cur_s = str(st.get("status", "NEW")).upper()
+                        cur_q = float(st.get("executedQty", exec_q) or exec_q)
+                        cur_p = float(st.get("avgPrice", avg_p) or avg_p)
+                        if cur_s == "FILLED":
+                            self.oms.transition(
+                                order.client_order_id,
+                                OrderStatus.FILLED,
+                                exchange_order_id=ex_id,
+                                fill_price=cur_p,
+                                filled_qty=cur_q or qty,
+                            )
+                            return order
+                        if cur_s == "PARTIALLY_FILLED":
+                            self.oms.transition(
+                                order.client_order_id,
+                                OrderStatus.PARTIALLY_FILLED,
+                                exchange_order_id=ex_id,
+                                fill_price=cur_p,
+                                filled_qty=cur_q,
+                            )
+                        if cur_s in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED"):
+                            self.oms.transition(
+                                order.client_order_id,
+                                OrderStatus.CANCELLED if "CANCEL" in cur_s else OrderStatus.EXPIRED,
+                                exchange_order_id=ex_id,
+                                fill_price=cur_p if cur_q > 0 else None,
+                                filled_qty=cur_q,
+                            )
+                            return order
+                except Exception:
+                    break
+
+            # Timeout reached: cancel open GTX order remainder cleanly
+            if ex_id:
+                self.exchange.cancel_order(symbol, ex_id)
+            if order.filled_qty > 0:
+                self.oms.transition(order.client_order_id, OrderStatus.PARTIALLY_FILLED)
+            else:
+                self.oms.transition(order.client_order_id, OrderStatus.CANCELLED)
+            return order
+
+        except Exception as e:
+            self.oms.transition(order.client_order_id, OrderStatus.REJECTED)
+            log.error(f"[EMS] GTX entry failed for {symbol} ({side} {qty} @ {limit_price}): {e}")
+            raise
+
+    def submit_reduce_only_exit(self, symbol: str, side: str, qty: float, ref_price: float) -> ManagedOrder:
+        """Closes open position quickly with a reduce-only MARKET exit order."""
+        order = self.oms.create_order(
+            symbol=symbol, side=side, order_type="MARKET_EXIT", quantity=qty, price=ref_price, time_in_force="IOC"
+        )
+        self.oms.transition(order.client_order_id, OrderStatus.SUBMITTED)
+        try:
+            resp = self.exchange.create_market_order(symbol=symbol, side=side, qty=qty, reduce_only=True)
+            ex_id = str(resp.get("orderId", "")) if isinstance(resp, dict) else ""
+            avg_p = float(resp.get("avgPrice", ref_price) or ref_price) if isinstance(resp, dict) else ref_price
+            self.oms.transition(
+                order.client_order_id,
+                OrderStatus.FILLED,
+                exchange_order_id=ex_id,
+                fill_price=avg_p,
+                filled_qty=qty,
+            )
+            return order
+        except Exception as e:
+            self.oms.transition(order.client_order_id, OrderStatus.REJECTED)
+            log.error(f"[EMS] Reduce-only exit rejected for {symbol}: {e}")
             raise
 
     def submit_conditional_bracket(

@@ -65,9 +65,13 @@ class IndependentRiskEngine:
         cooldown: int,
         exchange_position: float,
         drawdown_pct: float = 0.0,
-        daily_pnl_pct: float = 0.0
+        daily_pnl_pct: float = 0.0,
+        spread_bps: Optional[float] = None,
+        book_depth_usdt: Optional[float] = None,
+        expected_net_edge_bps: Optional[float] = None,
+        cooldown_remaining_sec: float = 0.0,
     ) -> RiskCheckResult:
-        """Executes hard pre-trade checks. Returns approved=False on any violation."""
+        """Executes hard pre-trade Position, Loss, Cooldown, and L2 Liquidity checks."""
         if self.halted:
             return self._veto(symbol, "CIRCUIT_BREAKER_HALT", f"Trading halted: {self.halt_reason}")
 
@@ -86,8 +90,12 @@ class IndependentRiskEngine:
         if in_trade or exchange_position != 0:
             return self._veto(symbol, "ALREADY_IN_POSITION", "Position already open")
 
-        if cooldown > 0:
-            return self._veto(symbol, "COOLDOWN_ACTIVE", f"Cooldown active ({cooldown} candles left)")
+        if cooldown > 0 or cooldown_remaining_sec > 0.0:
+            return self._veto(
+                symbol,
+                "COOLDOWN_ACTIVE",
+                f"Cooldown active ({cooldown_remaining_sec:.1f}s / {cooldown} units left)",
+            )
 
         leverage = int(getattr(self.config, "leverage", 3))
         if leverage > self.max_leverage:
@@ -106,6 +114,33 @@ class IndependentRiskEngine:
                 symbol,
                 "MAX_NOTIONAL_EXCEEDED",
                 f"Order notional ${notional:.2f} exceeds max cap ${self.max_position_notional_usdt:.2f}"
+            )
+
+        # Microstructure Liquidity & Edge Checks
+        max_spread = float(getattr(self.config, "max_spread_bps", 3.5))
+        if spread_bps is not None and spread_bps > max_spread:
+            return self._veto(
+                symbol,
+                "SPREAD_TOO_WIDE",
+                f"Spread {spread_bps:.2f}bps > max {max_spread:.2f}bps",
+            )
+
+        min_depth = float(getattr(self.config, "min_book_depth_usdt", 2500.0))
+        depth_mult = float(getattr(self.config, "min_depth_coverage_mult", 2.0))
+        req_depth = max(min_depth, notional * depth_mult)
+        if book_depth_usdt is not None and book_depth_usdt < req_depth:
+            return self._veto(
+                symbol,
+                "LOW_BOOK_LIQUIDITY",
+                f"Top-5 book depth ${book_depth_usdt:.2f} < required ${req_depth:.2f}",
+            )
+
+        min_net_edge = float(getattr(self.config, "min_net_edge_bps", 1.5))
+        if expected_net_edge_bps is not None and expected_net_edge_bps < min_net_edge:
+            return self._veto(
+                symbol,
+                "INSUFFICIENT_NET_EDGE",
+                f"Expected net edge {expected_net_edge_bps:.2f}bps < min {min_net_edge:.2f}bps",
             )
 
         return RiskCheckResult(approved=True, reason="RISK_APPROVED", code="OK")

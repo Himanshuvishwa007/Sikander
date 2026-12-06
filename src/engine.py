@@ -1,113 +1,96 @@
 """
-Sikander Institutional Quant + ML Trading Engine.
-Orchestrates all institutional subsystems (excluding Monitoring for now):
-  1. Market Data Platform  (Binance API REST/WS + IndicatorTracker + DB candles)
-  2. Alpha Engine          (Quant Multi-Regime Setups + ML Meta-Labeling Filter)
-  3. Portfolio Management  (PMS: equity, drawdown, daily PnL, position sizing)
-  4. Risk Management       (Independent Risk Engine: pre-trade vetoes, TP 1.4% / SL 0.9%, trailing stops)
-  5. Order Management      (Lightweight OMS: clientOrderId, order states, bracket linking)
-  6. Execution Management  (Binance EMS: market entry & conditional algo orders)
-  7. Post-Trade System     (Reconciliation, P&L & fee attribution, SQLite/CSV reporting)
+Sikander Institutional Event-Driven Order-Book & Microstructure Trading Engine.
+Orchestrates all 10 layers:
+  1. Exchange Connectivity    (BinanceWebSocketClient + BinanceExchange REST)
+  2. Market Data Engine       (Event normalization, sequence validation, LocalOrderBook)
+  3. Microstructure Engine    (100ms / 500ms / 1s OBI, OFI, Microprice, Spread, Depth, Slope, Trade Flow)
+  4. Context Engine           (1m Momentum, 5m Regime, 15m Context, Volatility, VWAP)
+  5. Alpha Engine             (Momentum, Mean Reversion, Statistical Microstructure Signals)
+  6. ML Engine                (Calibrated LightGBM / HistGB Meta-Labeling)
+  7. Signal Arbitration       (Expected Edge, Confidence, Conflict Resolution, Maker vs Taker)
+  8. Pre-Trade Risk Engine    (Position Limits, Loss Circuit Breakers, Liquidity & Spread Checks)
+  9. Execution & Position     (Hybrid GTX/Market OMS+EMS, Seconds-Long Exits, PMS & Post-Trade)
+ 10. Monitoring & Research DB (SQLite tick/decision/order store + MetricsMonitor)
 """
 
 import time
-import json
 import logging
 import threading
-from typing import Optional, Any
-from urllib.parse import urlparse
+from typing import Optional, Any, Dict
 
-import websocket as ws_client
-
-from src.indicators import IndicatorTracker
 from src.exchange import BinanceExchange
-from src.strategy import AdaptiveMultiRegimeStrategy
-from src.ml_filter import MLMetaFilter
-from src.storage.database import TradingDatabase
-from src.market_data.feed import MarketDataPlatform
+from src.connectivity.ws_client import BinanceWebSocketClient
+from src.market_data.feed import MarketDataEngine
+from src.market_data.orderbook import TradeEvent, DepthUpdateEvent, BookSnapshotEvent, CandleEvent
+from src.microstructure.features import MicrostructureEngine, MicrostructureFeatures
+from src.context.context_engine import ContextEngine
 from src.alpha.alpha_engine import AlphaEngine, AlphaSignal
+from src.ml.lgbm_engine import LightGBMMetaEngine, MLPredictionResult
+from src.arbitration.arbitrator import SignalArbitrator, ArbitratedDecision
 from src.pms.portfolio import PortfolioManager
 from src.risk.risk_engine import IndependentRiskEngine, RiskTargets
-from src.oms.order_manager import OrderManager
+from src.oms.order_manager import OrderManager, OrderStatus
 from src.ems.execution_engine import BinanceExecutionEngine
 from src.post_trade.post_trade import PostTradeSystem
 from src.recorder import DataRecorder
+from src.storage.database import TradingDatabase
+from src.monitoring.metrics import MetricsMonitor
 
 log = logging.getLogger("Sikander.Engine")
 
 
 class SikanderEngine:
-    """
-    Autonomous institutional trading engine instance for a single symbol.
-    """
+    """Autonomous event-driven microstructure engine for a single Binance Futures symbol."""
 
     def __init__(
         self,
         symbol: str,
         config: Any,
         exchange: BinanceExchange,
-        ml_filter: Optional[MLMetaFilter] = None,
-        ml_model: Optional[Any] = None,
+        ml_engine: Optional[LightGBMMetaEngine] = None,
         db: Optional[TradingDatabase] = None,
     ):
         self.symbol = symbol.upper()
         self.config = config
         self.exchange = exchange
 
-        # 1. Data Storage (SQLite / PostgreSQL-compatible)
+        # 10. Research DB & Monitoring
         db_path = getattr(config, "db_path", "data/sikander.db")
         self.db = db if db is not None else TradingDatabase(db_path=db_path)
+        self.metrics = MetricsMonitor(symbol=self.symbol)
+        self.recorder = DataRecorder(output_dir="data")
 
-        # 2. Market Data Platform
-        self.indicators = IndicatorTracker(
-            vwap_period=config.vwap_period,
-            band_multiplier=config.vwap_band_mult,
-            rsi_period=config.rsi_period,
-            adx_period=config.adx_period,
-            ema_period=config.ema_slow_period,
-            ema_fast_period=config.ema_fast_period,
-            ema_macro_period=getattr(config, "ema_macro_period", 288),
-            ema_slope_lookback=getattr(config, "ema_slope_lookback", 12),
-        )
-        self.market_data = MarketDataPlatform(
+        # 2. Market Data Engine (Sequence-Validated Local Order Book)
+        self.market_data = MarketDataEngine(
             symbol=self.symbol,
             config=config,
             exchange=exchange,
-            indicators=self.indicators,
             db=self.db,
         )
 
-        # 3. Alpha Engine (Quant Setup Generator + ML Meta-Filter)
-        self.ml_filter = ml_filter or MLMetaFilter(
-            model_path=getattr(config, "ml_model_path", "models/meta_model.joblib"),
-            default_threshold=getattr(config, "ml_confidence_threshold", 0.52),
+        # 3 & 4. Microstructure (100ms/500ms/1s) & Context (1m/5m/15m)
+        self.microstructure = MicrostructureEngine(
+            depth_levels=int(getattr(config, "depth_levels", 10))
         )
-        self.ml_model = ml_model  # Optional legacy reference
-        self.alpha_engine = AlphaEngine(
-            symbol=self.symbol,
-            config=config,
-            ml_filter=self.ml_filter,
-            db=self.db,
+        self.context = ContextEngine()
+
+        # 5, 6, 7. Alpha, Calibrated LightGBM ML Engine, and Signal Arbitration
+        self.alpha_engine = AlphaEngine(symbol=self.symbol, config=config, db=self.db)
+        self.ml_engine = ml_engine or LightGBMMetaEngine(
+            model_path=getattr(config, "ml_model_path", "models/lgbm_meta_model.joblib"),
+            default_threshold=float(getattr(config, "ml_confidence_threshold", 0.54)),
         )
-        self.strategy: AdaptiveMultiRegimeStrategy = self.alpha_engine.quant_strategy
+        self.arbitrator = SignalArbitrator(config=config)
         self.last_alpha_signal: Optional[AlphaSignal] = None
+        self.last_decision: Optional[ArbitratedDecision] = None
 
-        # 4. Portfolio Management System (PMS)
-        # In live/testnet modes, defer baseline equity until first exchange balance sync
-        # so small live accounts do not trigger false drawdown halts against sim_wallet_balance.
+        # 8 & 9. PMS, Pre-Trade Risk, OMS, Hybrid EMS, Post-Trade
         trading_mode = str(getattr(config, "trading_mode", "paper")).lower()
         init_bal = 0.0 if trading_mode in ("live", "testnet") else float(getattr(config, "sim_wallet_balance", 100.0))
         self.pms = PortfolioManager(config=config, initial_balance=init_bal, db=self.db)
-
-        # 5. Independent Risk Management System (TP 1.4% / SL 0.9%)
         self.risk_engine = IndependentRiskEngine(config=config, db=self.db)
-
-        # 6. Order Management System (OMS) & Execution Management System (EMS)
         self.oms = OrderManager(db=self.db)
         self.ems = BinanceExecutionEngine(exchange=exchange, oms=self.oms)
-
-        # 7. Post-Trade System (Reconciliation, P&L & Reporting)
-        self.recorder = DataRecorder(output_dir="data")
         self.post_trade = PostTradeSystem(
             symbol=self.symbol,
             pms=self.pms,
@@ -116,218 +99,177 @@ class SikanderEngine:
             recorder=self.recorder,
         )
 
-        # State tracking
+        # Position & timing state (seconds-long positions)
         self.in_trade: bool = False
-        self.cooldown: int = 0
-        self.sl_algo_id: Optional[str] = None
-        self.tp_algo_id: Optional[str] = None
         self.entry_price: Optional[float] = None
+        self.entry_ts_ms: Optional[int] = None
         self.current_sl: Optional[float] = None
         self.current_qty: Optional[float] = None
         self.current_side: Optional[str] = None
         self.current_setup: str = "NONE"
-        self.breakeven_locked: bool = False
-        self.bars_in_trade: int = 0
+        self.current_prob: float = 0.5
+        self.sl_algo_id: Optional[str] = None
+        self.tp_algo_id: Optional[str] = None
+        self.cooldown_until_ms: int = 0
+        self.cooldown: int = 0
 
-        # Concurrency & lifecycle
         self._trade_lock = threading.Lock()
         self.stop_event = threading.Event()
-        self.last_candle_time: float = time.time()
-        self._ws: Optional[ws_client.WebSocketApp] = None
+        self.ws_client: Optional[BinanceWebSocketClient] = None
 
-        # Precision parameters (cached from exchange via EMS)
         filters = self.ems.get_filters(self.symbol)
         self.step: float = filters["step"]
         self.tick: float = filters["tick"]
         self.min_notional: float = filters["min_notional"]
 
-    def cancel_all_algo_orders(self) -> None:
-        """Cancels active TP and SL algo orders for this symbol via EMS & OMS."""
-        orders_to_cancel = [self.sl_algo_id, self.tp_algo_id]
-        self.sl_algo_id = None
-        self.tp_algo_id = None
-        self.ems.cancel_all_symbol_orders(self.symbol, orders_to_cancel)
-
-    def position_monitor(self) -> None:
-        """
-        Background daemon thread.
-        Polls position status, triggers 2-stage trailing stops via Risk Engine,
-        and invokes Post-Trade reconciliation when a position closes.
-        """
-        log.info(f"[{self.symbol}] Position monitor started")
-        while not self.stop_event.is_set():
-            try:
-                amt = self.exchange.get_position(self.symbol)
-                if amt is not None:
-                    with self._trade_lock:
-                        if self.in_trade and amt == 0.0:
-                            log.info(f"[{self.symbol}] Position closed (flat) — cancelling orphan orders & reconciling")
-                            exit_p = self.exchange.get_price(self.symbol) or self.entry_price or 0.0
-                            closed_side = self.current_side or "BUY"
-                            closed_entry = self.entry_price or exit_p
-                            closed_qty = self.current_qty or 0.0
-                            bars_held = self.bars_in_trade
-
-                            self.cancel_all_algo_orders()
-                            if closed_qty > 0 and closed_entry > 0:
-                                summary = self.post_trade.reconcile_closed_position(
-                                    side=closed_side,
-                                    entry_price=closed_entry,
-                                    exit_price=exit_p,
-                                    quantity=closed_qty,
-                                    exit_reason="TP_SL_OR_MANUAL_CLOSE",
-                                    leverage=int(getattr(self.config, "leverage", 3)),
-                                    duration_candles=max(1, bars_held),
-                                )
-                                if summary.net_pnl < 0:
-                                    loss_cool = int(getattr(self.config, "loss_cooldown_candles", 24))
-                                    self.cooldown = max(self.cooldown, loss_cool)
-                                    log.info(f"[{self.symbol}] Loss exit detected — enforcing {self.cooldown}-candle post-SL cooldown")
-                            self.in_trade = False
-                            self.entry_price = None
-                            self.current_sl = None
-                            self.current_qty = None
-                            self.current_side = None
-                            self.breakeven_locked = False
-                            self.bars_in_trade = 0
-                        elif not self.in_trade and amt != 0.0:
-                            self.in_trade = True
-                            self.post_trade.record_startup_sync(amt)
-                            if not self.sl_algo_id and not self.tp_algo_id:
-                                self.protect_existing_position(amt)
-                        elif self.in_trade and amt != 0.0 and self.entry_price and self.current_sl and getattr(self.config, "enable_trailing_stop", False):
-                            current_p = self.exchange.get_price(self.symbol)
-                            if current_p and current_p > 0:
-                                pos_side = "BUY" if amt > 0 else "SELL"
-                                new_sl = self.risk_engine.check_trailing_stop(
-                                    side=pos_side,
-                                    entry_price=self.entry_price,
-                                    current_price=current_p,
-                                    current_sl=self.current_sl,
-                                    tick_size=self.tick,
-                                )
-                                if new_sl is not None:
-                                    close_side = "SELL" if pos_side == "BUY" else "BUY"
-                                    qty = abs(amt)
-                                    gain_pct = abs(current_p - self.entry_price) / self.entry_price
-                                    tag = "PROFIT LOCK" if gain_pct >= getattr(self.config, "profit_lock_trigger_pct", 0.009) else "BREAK-EVEN"
-                                    log.info(
-                                        f"[{self.symbol}] {tag} TRIGGERED | Price={current_p:.2f} (+{gain_pct*100:.2f}%) | "
-                                        f"Moving SL {self.current_sl:.2f} -> {new_sl:.2f}"
-                                    )
-                                    if self.sl_algo_id:
-                                        try:
-                                            self.ems.cancel_conditional_order(
-                                                self.symbol, self.oms.active_sl_id, self.sl_algo_id
-                                            )
-                                        except Exception as ce:
-                                            log.warning(f"[{self.symbol}] Failed to cancel prior SL {self.sl_algo_id}: {ce}")
-                                    try:
-                                        sl_order = self.ems.submit_conditional_bracket(
-                                            symbol=self.symbol,
-                                            side=close_side,
-                                            order_type="STOP_MARKET",
-                                            trigger_price=new_sl,
-                                            qty=qty,
-                                            parent_order_id=self.oms.active_entry_id,
-                                        )
-                                        self.sl_algo_id = sl_order.exchange_order_id
-                                        self.oms.active_sl_id = sl_order.client_order_id
-                                        self.current_sl = new_sl
-                                        self.breakeven_locked = True
-                                        log.info(f"[{self.symbol}] {tag} SL Order active: ID={self.sl_algo_id}")
-                                    except Exception as pe:
-                                        log.error(f"[{self.symbol}] Failed to place {tag} SL order: {pe}")
-            except Exception as e:
-                log.warning(f"[{self.symbol}] Monitor check error: {e}")
-
-            self.stop_event.wait(self.config.position_poll_interval)
-
-        log.info(f"[{self.symbol}] Position monitor stopped")
-
-    def protect_existing_position(self, amt: float) -> None:
-        """Protects an existing open position with Risk Engine TP (1.4%) and SL (0.9%) brackets."""
-        try:
-            entry = self.exchange.get_position_entry(self.symbol)
-            if not entry or entry == 0:
-                return
-
-            side = "BUY" if amt > 0 else "SELL"
-            close_side = "SELL" if side == "BUY" else "BUY"
-            qty = abs(amt)
-
-            targets: RiskTargets = self.risk_engine.calculate_targets(
-                side=side,
-                entry_price=entry,
-                tick_size=self.tick,
-            )
-
-            log.info(
-                f"[{self.symbol}] Protecting open {side} position | Entry={entry:.2f} | "
-                f"TP={targets.take_profit:.2f} (+{targets.tp_pct*100:.2f}%) | "
-                f"SL={targets.stop_loss:.2f} (-{targets.sl_pct*100:.2f}%) | Qty={qty}"
-            )
-
-            sl_order = self.ems.submit_conditional_bracket(
-                symbol=self.symbol,
-                side=close_side,
-                order_type="STOP_MARKET",
-                trigger_price=targets.stop_loss,
-                qty=qty,
-            )
-            tp_order = self.ems.submit_conditional_bracket(
-                symbol=self.symbol,
-                side=close_side,
-                order_type="TAKE_PROFIT_MARKET",
-                trigger_price=targets.take_profit,
-                qty=qty,
-            )
-
-            self.sl_algo_id = sl_order.exchange_order_id
-            self.tp_algo_id = tp_order.exchange_order_id
-            self.oms.register_bracket("existing_pos", sl_order.client_order_id, tp_order.client_order_id)
-
-            self.entry_price = entry
-            self.current_sl = targets.stop_loss
-            self.current_qty = qty
-            self.current_side = side
-            self.breakeven_locked = False
-
-        except Exception as e:
-            log.warning(f"[{self.symbol}] Could not attach TP/SL to open position: {e}")
-
     def preload_data(self) -> None:
-        """Preloads historical klines via MarketDataPlatform to initialize indicator buffers."""
-        try:
-            vals = self.market_data.preload_history(limit=self.config.vwap_period)
-            vwap_str = f"{vals.vwap:.2f}" if vals.vwap else "NA"
-            band_str = f"[{vals.lower_band:.2f} - {vals.upper_band:.2f}]" if vals.lower_band else "NA"
-            rsi_str = f"{vals.rsi:.1f}" if vals.rsi else "NA"
-            adx_str = f"{vals.adx:.1f}" if vals.adx else "NA"
-            log.info(
-                f"[{self.symbol}] Preload complete — VWAP={vwap_str} | Bands={band_str} | RSI={rsi_str} | ADX={adx_str}"
-            )
-        except Exception as e:
-            log.error(f"[{self.symbol}] Failed to preload historical data: {e}")
-            raise
+        """Synchronizes initial L2 REST depth snapshot and 1m/5m/15m context history."""
+        candles_by_iv = self.market_data.preload_context_klines()
+        ctx = self.context.preload(candles_by_iv)
+        snap = self.market_data.sync_order_book_snapshot()
+        if snap is not None and self.market_data.book.synced:
+            self.microstructure.on_book_update(self.market_data.book, now_ms=snap.timestamp_ms or int(time.time() * 1000))
+        log.info(
+            f"[{self.symbol}] Preload complete | Context 5m={ctx.regime_5m.value} "
+            f"ATR5m={ctx.atr_5m_bps:.1f}bps | BookSynced={self.market_data.book.synced}"
+        )
 
-    def place_trade(
-        self,
-        side: str,
-        price: float,
-        vwap_target: Optional[float] = None,
-        ml_confidence: float = 0.55,
-        quant_setup: str = "NONE",
-    ) -> None:
+    def process_event(self, raw_event: Dict[str, Any]) -> Optional[ArbitratedDecision]:
         """
-        Full Institutional Execution Pipeline:
-          PMS Sizing -> Independent Risk Engine Check -> EMS Market Entry ->
-          Risk Target Calculation (TP 1.4% / SL 0.9%) -> EMS Bracket Orders -> OMS + PostTrade Open
+        Unified event-driven processing entrypoint for WebSocket ticks, L2 depth diffs,
+        REST snapshots, and multi-resolution candle closes.
         """
+        t0 = time.perf_counter()
+        evt = self.market_data.process_raw_event(raw_event)
+        self.metrics.set_gauge("resync_count", float(self.market_data.resync_count))
+        self.metrics.set_gauge("sequence_gaps", float(self.market_data.book.sequence_gaps))
+
+        if evt is None:
+            return None
+
+        micro: Optional[MicrostructureFeatures] = None
+
+        if isinstance(evt, (DepthUpdateEvent, BookSnapshotEvent)):
+            self.metrics.inc("book_updates")
+            micro = self.microstructure.on_book_update(self.market_data.book, now_ms=evt.timestamp_ms)
+        elif isinstance(evt, TradeEvent):
+            self.metrics.inc("trade_events")
+            self.context.on_trade(evt)
+            micro = self.microstructure.on_trade(evt, self.market_data.book if self.market_data.book.synced else None)
+        elif isinstance(evt, CandleEvent):
+            self.metrics.inc("candle_events")
+            self.context.on_candle(evt)
+            if self.db is not None and evt.is_closed:
+                self.db.record_candle(
+                    evt.open_time_ms, evt.symbol, evt.open, evt.high, evt.low, evt.close, evt.volume, interval=evt.interval
+                )
+            micro = self.microstructure.latest_features
+
+        if micro is None or not self.market_data.book.synced:
+            return None
+
+        self.metrics.set_gauge("last_spread_bps", micro.spread_bps)
+
+        if self.pms.check_daily_reset():
+            self.risk_engine.reset_daily_halt()
+
+        # 1. Seconds-long Active Position Exit Check (Horizon + Microstructure Flow Flip)
+        if self.in_trade and self.current_side and self.entry_price:
+            held_sec = max(0.0, (micro.timestamp_ms - (self.entry_ts_ms or micro.timestamp_ms)) / 1000.0)
+            exit_reason = self.alpha_engine.check_microstructure_exit(
+                side=self.current_side,
+                micro=micro,
+                held_sec=held_sec,
+                entry_price=self.entry_price,
+            )
+            if exit_reason:
+                self.close_active_position(exit_price=micro.mid_price, reason=exit_reason)
+                return None
+            return None
+
+        # 2. Alpha Candidates -> LightGBM Calibration -> Signal Arbitration
+        ctx = self.context.latest_context
+        candidates = self.alpha_engine.generate_candidates(micro=micro, ctx=ctx)
+        if not candidates:
+            return None
+
+        self.metrics.inc("candidates_generated", len(candidates))
+        micro_dict = micro.to_feature_dict()
+        ctx_dict = ctx.to_feature_dict()
+        tp_bps = float(getattr(self.config, "tp_bps", 18.0))
+        sl_bps = float(getattr(self.config, "sl_bps", 12.0))
+        ml_th = float(getattr(self.config, "ml_confidence_threshold", 0.54))
+
+        ml_results: Dict[int, MLPredictionResult] = {}
+        for idx, cand in enumerate(candidates):
+            ml_results[idx] = self.ml_engine.evaluate_candidate(
+                micro_feats=micro_dict,
+                context_feats=ctx_dict,
+                side=cand.side,
+                source=cand.source,
+                raw_score=cand.raw_score,
+                raw_expected_edge_bps=cand.expected_edge_bps,
+                tp_bps=tp_bps,
+                sl_bps=sl_bps,
+                threshold=ml_th,
+            )
+
+        decision = self.arbitrator.arbitrate(candidates=candidates, ml_results=ml_results, micro=micro)
+        self.last_decision = decision
+
+        if decision.conflict_detected:
+            self.metrics.inc("arb_conflicts")
+        if self.db is not None:
+            self.db.record_arbitration(
+                symbol=self.symbol,
+                approved=decision.approved,
+                side=decision.side,
+                source=decision.source,
+                execution_mode=decision.execution_mode,
+                confidence=decision.confidence,
+                net_edge_bps=decision.expected_net_edge_bps,
+                conflict_detected=decision.conflict_detected,
+                reason=decision.reason,
+            )
+
+        self.last_alpha_signal = AlphaSignal(
+            signal=decision.side if decision.approved else None,
+            quant_setup=decision.source,
+            regime=ctx.regime_5m,
+            ml_probability=decision.confidence,
+            ml_approved=decision.approved,
+            confidence=decision.confidence,
+            expected_net_edge_bps=decision.expected_net_edge_bps,
+            execution_mode=decision.execution_mode,
+            reason=decision.reason,
+        )
+
+        if self.db is not None and decision.side:
+            self.db.record_signal(
+                symbol=self.symbol,
+                quant_setup=decision.source,
+                quant_side=decision.side,
+                ml_probability=decision.confidence,
+                approved=decision.approved,
+                reason=decision.reason,
+                close_price=micro.mid_price,
+            )
+
+        if decision.approved and decision.side:
+            self.metrics.inc("arb_approved")
+            self.execute_decision(decision=decision, micro=micro)
+
+        self.metrics.set_gauge("last_eval_latency_ms", (time.perf_counter() - t0) * 1000.0)
+        return decision
+
+    def execute_decision(self, decision: ArbitratedDecision, micro: MicrostructureFeatures) -> None:
+        """Executes an arbitrated signal through PMS sizing, Pre-Trade Risk, Hybrid EMS, and OMS."""
+        if not decision.approved or not decision.side:
+            return
+
         with self._trade_lock:
             exchange_pos = self.exchange.get_position(self.symbol)
             if exchange_pos is None:
-                log.warning(f"[{self.symbol}] Exchange position query failed; skipping trade for safety")
                 return
             if exchange_pos != 0:
                 self.in_trade = True
@@ -335,22 +277,30 @@ class SikanderEngine:
 
             balance = self.exchange.get_balance()
             self.pms.sync_balance(balance)
-            if self.pms.check_daily_reset():
-                self.risk_engine.reset_daily_halt()
 
-            allocation = self.pms.compute_target_allocation(
+            bb = self.market_data.book.best_bid
+            ba = self.market_data.book.best_ask
+            if decision.side == "BUY":
+                entry_ref = bb[0] if (bb and decision.execution_mode == "MAKER_GTX") else (ba[0] if ba else micro.mid_price)
+                book_depth = micro.ask_depth_usdt_5
+            else:
+                entry_ref = ba[0] if (ba and decision.execution_mode == "MAKER_GTX") else (bb[0] if bb else micro.mid_price)
+                book_depth = micro.bid_depth_usdt_5
+
+            alloc = self.pms.compute_target_allocation(
                 balance=balance,
-                price=price,
+                price=entry_ref,
                 step_size=self.step,
-                ml_confidence=ml_confidence,
+                ml_confidence=decision.confidence,
             )
-            qty = allocation.quantity
+            qty = alloc.quantity
+            cool_rem = max(0.0, (self.cooldown_until_ms - micro.timestamp_ms) / 1000.0)
 
             risk_check = self.risk_engine.pre_trade_check(
                 symbol=self.symbol,
-                side=side,
+                side=decision.side,
                 quantity=qty,
-                price=price,
+                price=entry_ref,
                 balance=balance,
                 min_notional=self.min_notional,
                 in_trade=self.in_trade,
@@ -358,425 +308,209 @@ class SikanderEngine:
                 exchange_position=exchange_pos,
                 drawdown_pct=self.pms.current_drawdown_pct,
                 daily_pnl_pct=self.pms.daily_pnl_pct,
+                spread_bps=micro.spread_bps,
+                book_depth_usdt=book_depth,
+                expected_net_edge_bps=decision.expected_net_edge_bps,
+                cooldown_remaining_sec=cool_rem,
             )
             if not risk_check.approved:
+                self.metrics.inc("risk_vetoes")
                 log.warning(f"[{self.symbol}] [RISK VETO] {risk_check.code}: {risk_check.reason}")
                 return
 
-            close_side = "SELL" if side == "BUY" else "BUY"
-
             try:
-                log.info(f"[{self.symbol}] [EMS] Submitting {side} MARKET order ({qty} units | {allocation.reason})...")
-                entry_order = self.ems.submit_market_entry(
+                order = self.ems.submit_hybrid_entry(
                     symbol=self.symbol,
-                    side=side,
+                    side=decision.side,
                     qty=qty,
-                    ref_price=price,
+                    limit_price=entry_ref,
+                    execution_mode=decision.execution_mode,
+                    timeout_ms=int(getattr(self.config, "gtx_timeout_ms", 1500)),
                 )
-
-                time.sleep(0.5)
-
-                entry = self.exchange.get_position_entry(self.symbol)
-                if not entry or entry == 0:
-                    log.error(f"[{self.symbol}] Could not fetch entry price — aborting SL/TP placement")
+                if order.status not in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) or order.filled_qty <= 0:
+                    log.info(f"[{self.symbol}] [EMS] Unfilled {decision.execution_mode} ({order.status.value}) — skipped")
                     return
 
+                filled_qty = order.filled_qty
+                filled_price = self.exchange.get_position_entry(self.symbol) or order.avg_fill_price or entry_ref
+
+                if decision.execution_mode == "MAKER_GTX":
+                    self.metrics.inc("maker_fills")
+                else:
+                    self.metrics.inc("taker_fills")
+
                 targets: RiskTargets = self.risk_engine.calculate_targets(
-                    side=side,
-                    entry_price=entry,
+                    side=decision.side,
+                    entry_price=filled_price,
                     tick_size=self.tick,
                 )
-
-                log.info(
-                    f"[{self.symbol}] {side} FILLED | Entry={targets.entry_price:.2f} | "
-                    f"TP={targets.take_profit:.2f} (+{targets.tp_pct*100:.2f}%) | "
-                    f"SL={targets.stop_loss:.2f} (-{targets.sl_pct*100:.2f}%) | "
-                    f"R:R={targets.risk_reward_ratio:.2f}:1 | Qty={qty}"
-                )
-
+                close_side = "SELL" if decision.side == "BUY" else "BUY"
                 sl_order = self.ems.submit_conditional_bracket(
                     symbol=self.symbol,
                     side=close_side,
                     order_type="STOP_MARKET",
                     trigger_price=targets.stop_loss,
-                    qty=qty,
-                    parent_order_id=entry_order.client_order_id,
+                    qty=filled_qty,
+                    parent_order_id=order.client_order_id,
                 )
                 tp_order = self.ems.submit_conditional_bracket(
                     symbol=self.symbol,
                     side=close_side,
                     order_type="TAKE_PROFIT_MARKET",
                     trigger_price=targets.take_profit,
-                    qty=qty,
-                    parent_order_id=entry_order.client_order_id,
+                    qty=filled_qty,
+                    parent_order_id=order.client_order_id,
                 )
 
                 self.sl_algo_id = sl_order.exchange_order_id
                 self.tp_algo_id = tp_order.exchange_order_id
-                self.oms.register_bracket(
-                    entry_order.client_order_id,
-                    sl_order.client_order_id,
-                    tp_order.client_order_id,
-                )
-
-                self.recorder.record_trade_open(
-                    symbol=self.symbol,
-                    side=side,
-                    entry_price=targets.entry_price,
-                    quantity=qty,
-                    leverage=int(getattr(self.config, "leverage", 3)),
-                    tp_price=targets.take_profit,
-                    sl_price=targets.stop_loss,
-                    balance=balance,
-                    mode=str(getattr(self.config, "trading_mode", "paper")).upper(),
-                )
-
-                self.entry_price = targets.entry_price
-                self.current_sl = targets.stop_loss
-                self.current_qty = qty
-                self.current_side = side
-                self.current_setup = quant_setup
-                self.breakeven_locked = False
-                self.bars_in_trade = 0
+                self.oms.register_bracket(order.client_order_id, sl_order.client_order_id, tp_order.client_order_id)
 
                 self.in_trade = True
-                self.cooldown = self.config.cooldown_candles
+                self.entry_price = filled_price
+                self.entry_ts_ms = micro.timestamp_ms
+                self.current_sl = targets.stop_loss
+                self.current_qty = filled_qty
+                self.current_side = decision.side
+                self.current_setup = decision.source
+                self.current_prob = decision.confidence
 
+                log.info(
+                    f"[{self.symbol}] OPEN {decision.side} ({decision.execution_mode}) @ {filled_price:.2f} | "
+                    f"Qty={filled_qty} | TP={targets.take_profit:.2f} SL={targets.stop_loss:.2f} | {decision.reason}"
+                )
             except Exception as e:
-                log.error(f"[{self.symbol}] TRADE ERROR: {e}")
+                log.error(f"[{self.symbol}] Execution error: {e}")
                 self.cancel_all_algo_orders()
 
-    def exit_position_on_regime_shift(self, close_price: float, reason: str) -> None:
-        """Closes an active position when market behavior flips against the trade thesis."""
+    def close_active_position(self, exit_price: float, reason: str) -> None:
         with self._trade_lock:
             if not self.in_trade or not self.current_side or not self.current_qty or not self.entry_price:
                 return
             close_side = "SELL" if self.current_side == "BUY" else "BUY"
             qty = self.current_qty
             try:
-                log.info(f"[{self.symbol}] [REGIME_EXIT] Closing {self.current_side} @ {close_price:.2f} | {reason}")
-                self.ems.submit_market_entry(
-                    symbol=self.symbol,
-                    side=close_side,
-                    qty=qty,
-                    ref_price=close_price,
-                )
+                self.ems.submit_reduce_only_exit(self.symbol, close_side, qty, exit_price)
                 self.cancel_all_algo_orders()
                 summary = self.post_trade.reconcile_closed_position(
                     side=self.current_side,
                     entry_price=self.entry_price,
-                    exit_price=close_price,
+                    exit_price=exit_price,
                     quantity=qty,
-                    exit_reason=f"REGIME_SHIFT_EXIT:{reason}",
+                    exit_reason=reason,
                     leverage=int(getattr(self.config, "leverage", 3)),
-                    duration_candles=max(1, self.bars_in_trade),
+                    duration_candles=1,
                 )
+                self.ml_engine.record_outcome(self.current_prob, summary.net_pnl > 0)
+                self.metrics.inc("trades_closed")
+                self.metrics.inc("realized_net_pnl_usdt", summary.net_pnl)
+
+                cool_sec = (
+                    float(getattr(self.config, "loss_cooldown_sec", 3.0))
+                    if summary.net_pnl < 0
+                    else float(getattr(self.config, "cooldown_sec", 1.0))
+                )
+                now_ms = self.market_data.book.last_event_ts_ms or int(time.time() * 1000)
+                self.cooldown_until_ms = now_ms + int(cool_sec * 1000)
+
                 self.in_trade = False
                 self.entry_price = None
+                self.entry_ts_ms = None
                 self.current_sl = None
                 self.current_qty = None
                 self.current_side = None
                 self.current_setup = "NONE"
-                self.breakeven_locked = False
-                self.bars_in_trade = 0
-                if summary.net_pnl < 0:
-                    loss_cool = int(getattr(self.config, "loss_cooldown_candles", 12))
-                    self.cooldown = max(self.cooldown, loss_cool)
-                else:
-                    self.cooldown = int(getattr(self.config, "cooldown_candles", 1))
             except Exception as e:
-                log.error(f"[{self.symbol}] REGIME_EXIT failed: {e}")
+                log.error(f"[{self.symbol}] Close failed: {e}")
 
-    def process_candle(
-        self,
-        open_p: float,
-        high: float,
-        low: float,
-        close: float,
-        volume: float,
-        timestamp: Optional[int] = None,
-    ) -> None:
-        """Unified candle processing entrypoint for live feed and testing."""
-        self.on_kline(open_p=open_p, high=high, low=low, close=close, volume=volume, timestamp=timestamp)
+    def cancel_all_algo_orders(self) -> None:
+        orders_to_cancel = [self.sl_algo_id, self.tp_algo_id]
+        self.sl_algo_id = None
+        self.tp_algo_id = None
+        self.ems.cancel_all_symbol_orders(self.symbol, orders_to_cancel)
 
-    def on_kline(
-        self,
-        open_p: float,
-        high: float,
-        low: float,
-        close: float,
-        volume: float,
-        timestamp: Optional[int] = None,
-    ) -> None:
-        """Handles a newly closed candle through MarketData -> AlphaEngine -> Risk/PMS/OMS/EMS."""
-        if self.pms.check_daily_reset():
-            self.risk_engine.reset_daily_halt()
+    def position_monitor(self) -> None:
+        log.info(f"[{self.symbol}] Position monitor started")
+        while not self.stop_event.is_set():
+            try:
+                amt = self.exchange.get_position(self.symbol)
+                if amt is not None:
+                    with self._trade_lock:
+                        if self.in_trade and amt == 0.0:
+                            exit_p = self.exchange.get_price(self.symbol) or self.entry_price or 0.0
+                            closed_side = self.current_side or "BUY"
+                            closed_entry = self.entry_price or exit_p
+                            closed_qty = self.current_qty or 0.0
+                            self.cancel_all_algo_orders()
+                            if closed_qty > 0 and closed_entry > 0:
+                                summary = self.post_trade.reconcile_closed_position(
+                                    side=closed_side,
+                                    entry_price=closed_entry,
+                                    exit_price=exit_p,
+                                    quantity=closed_qty,
+                                    exit_reason="BRACKET_TP_SL_OR_MANUAL",
+                                    leverage=int(getattr(self.config, "leverage", 3)),
+                                    duration_candles=1,
+                                )
+                                self.ml_engine.record_outcome(self.current_prob, summary.net_pnl > 0)
+                                self.metrics.inc("trades_closed")
+                                self.metrics.inc("realized_net_pnl_usdt", summary.net_pnl)
+                            self.in_trade = False
+                            self.entry_price = None
+                            self.entry_ts_ms = None
+                            self.current_sl = None
+                            self.current_qty = None
+                            self.current_side = None
+                        elif not self.in_trade and amt != 0.0:
+                            self.in_trade = True
+                            self.post_trade.record_startup_sync(amt)
+            except Exception as e:
+                log.warning(f"[{self.symbol}] Monitor check error: {e}")
+            self.stop_event.wait(float(getattr(self.config, "position_poll_interval", 1.0)))
 
-        vals = self.market_data.ingest_candle(
-            open_p=open_p,
-            high=high,
-            low=low,
-            close=close,
-            volume=volume,
-            timestamp=timestamp,
-        )
-
-        alpha_sig = self.alpha_engine.generate_signal(
-            close=close,
-            indicators=vals,
-            open_price=open_p,
-            high=high,
-            low=low,
-            volume=volume,
-        )
-        self.last_alpha_signal = alpha_sig
-
-        rsi_str = f"{vals.rsi:.1f}" if vals.rsi else "NA"
-        adx_str = f"{vals.adx:.1f}" if vals.adx else "NA"
-        vwap_str = f"{vals.vwap:.2f}" if vals.vwap else "NA"
-        ml_str = f"ML={alpha_sig.ml_probability*100:.1f}%" if alpha_sig.quant_setup != "NONE" else "ML=NA"
-
-        log.info(
-            f"[{self.symbol}] CLOSE={close:.2f} | REGIME={alpha_sig.regime.value} | "
-            f"SETUP={alpha_sig.quant_setup} | {ml_str} | VWAP={vwap_str} | "
-            f"RSI={rsi_str} | ADX={adx_str} | IN_TRADE={self.in_trade}"
-        )
-
-        if self.in_trade and self.current_side and self.entry_price:
-            regime_exit_reason = self.alpha_engine.check_regime_exit(
-                side=self.current_side,
-                setup_name=self.current_setup,
-                indicators=vals,
-                bars_held=self.bars_in_trade,
-                entry_price=self.entry_price,
-                current_price=close,
-            )
-            if regime_exit_reason:
-                self.exit_position_on_regime_shift(close_price=close, reason=regime_exit_reason)
-                return
-
-            max_hold = int(getattr(self.config, "max_hold_candles", 48))
-            if max_hold > 0 and self.bars_in_trade >= max_hold:
-                self.exit_position_on_regime_shift(
-                    close_price=close,
-                    reason=f"HORIZON_EXIT ({self.bars_in_trade} bars >= {max_hold})",
-                )
-                return
-
-        if alpha_sig.signal:
-            log.info(
-                f"[{self.symbol}] *** TRIGGER {alpha_sig.signal} | Setup={alpha_sig.quant_setup} | "
-                f"{alpha_sig.reason} ***"
-            )
-            self.place_trade(
-                side=alpha_sig.signal,
-                price=close,
-                vwap_target=vals.vwap,
-                ml_confidence=alpha_sig.confidence,
-                quant_setup=alpha_sig.quant_setup,
-            )
-
-        with self._trade_lock:
-            if self.in_trade:
-                self.bars_in_trade += 1
-            if self.cooldown > 0:
-                self.cooldown -= 1
-
-    def on_ws_message(self, message: str) -> None:
-        """Parses Binance WebSocket message."""
-        try:
-            msg = json.loads(message)
-            self.last_candle_time = time.time()
-
-            if msg.get("e") == "kline":
-                k = msg["k"]
-                if not k.get("x", False):
-                    return
-
-                self.on_kline(
-                    open_p=float(k["o"]),
-                    high=float(k["h"]),
-                    low=float(k["l"]),
-                    close=float(k["c"]),
-                    volume=float(k["v"]),
-                    timestamp=int(k["t"]),
-                )
-
-        except Exception as e:
-            log.error(f"[{self.symbol}] WS parse error: {e}")
+    def run_rest_polling(self, fallback_duration_sec: int = 999999999) -> None:
+        """Fallback REST depth+ticker polling loop when WebSockets are unavailable."""
+        deadline = time.time() + fallback_duration_sec
+        while not self.stop_event.is_set() and time.time() < deadline:
+            try:
+                snap = self.exchange.fetch_order_book(self.symbol, limit=20)
+                if isinstance(snap, dict):
+                    snap.setdefault("E", int(time.time() * 1000))
+                    self.process_event(snap)
+            except Exception as e:
+                log.warning(f"[{self.symbol}] REST depth poll error: {e}")
+            self.stop_event.wait(0.5)
 
     def start(self) -> None:
-        """Starts the autonomous trading loop (alias for run)."""
         self.run()
 
     def run(self) -> None:
-        """Main execution loop."""
-        log.info(f"[{self.symbol}] Initializing leverage to {self.config.leverage}x...")
+        log.info(f"[{self.symbol}] Initializing leverage={self.config.leverage}x (Event-Driven Microstructure)...")
         self.exchange.set_leverage(symbol=self.symbol, leverage=self.config.leverage)
         live_bal = self.exchange.get_balance()
         if live_bal and live_bal > 0:
             self.pms.sync_balance(live_bal)
-            log.info(f"[{self.symbol}] Synced account equity: {live_bal:.2f} USDT")
         self.preload_data()
 
-        monitor_thread = threading.Thread(
-            target=self.position_monitor,
-            name=f"monitor-{self.symbol}",
-            daemon=True,
-        )
+        monitor_thread = threading.Thread(target=self.position_monitor, name=f"monitor-{self.symbol}", daemon=True)
         monitor_thread.start()
 
-        rr_str = f"{self.config.tp_pct_min / self.config.sl_pct:.2f}:1 R:R" if self.config.sl_pct else "NA"
-        log.info(
-            f"[{self.symbol}] BOT STARTED | Architecture=Quant+ML Meta-Labeling | "
-            f"SL=-{self.config.sl_pct*100:.1f}% | TP=+{self.config.tp_pct_min*100:.1f}% ({rr_str}) | "
-            f"BreakEven=+{self.config.breakeven_trigger_pct*100:.1f}% | ProfitLock=+{self.config.profit_lock_trigger_pct*100:.2f}%"
-        )
-
-        if self.config.data_feed == "rest":
-            log.info(f"[{self.symbol}] Data Feed Mode: REST Polling (every 5s)")
-            self.run_rest_polling(fallback_duration_sec=999999999)
+        if str(getattr(self.config, "data_feed", "ws")).lower() == "rest":
+            self.run_rest_polling()
             return
 
-        stream_name = f"{self.symbol.lower()}@kline_{self.config.interval}"
-        ws_url = f"{self.config.ws_base_url}/{stream_name}"
-
-        consecutive_ws_failures = 0
-        max_ws_failures = 3
-
-        while not self.stop_event.is_set():
-            if consecutive_ws_failures >= max_ws_failures:
-                log.warning(
-                    f"[{self.symbol}] WebSocket disconnected {consecutive_ws_failures}x. "
-                    f"Switching to REST Polling Mode..."
-                )
-                self.run_rest_polling(fallback_duration_sec=3600)
-                consecutive_ws_failures = 0
-                continue
-
-            self._ws = None
-            wst = None
-            ws_closed_event = threading.Event()
-            connect_start_time = time.time()
-            received_any_message = False
-
-            try:
-                def _on_message(_ws, message):
-                    nonlocal received_any_message
-                    received_any_message = True
-                    self.on_ws_message(message)
-
-                def _on_error(_ws, error):
-                    log.error(f"[{self.symbol}] WS error: {error}")
-                    ws_closed_event.set()
-
-                def _on_open(_ws):
-                    log.info(f"[{self.symbol}] WebSocket connected ({stream_name})")
-                    self.last_candle_time = time.time()
-
-                def _on_close(_ws, status_code, msg):
-                    log.info(f"[{self.symbol}] WebSocket closed (Code: {status_code}, Msg: {msg})")
-                    ws_closed_event.set()
-
-                self._ws = ws_client.WebSocketApp(
-                    ws_url,
-                    on_message=_on_message,
-                    on_error=_on_error,
-                    on_open=_on_open,
-                    on_close=_on_close,
-                )
-
-                run_kwargs = {"ping_interval": 20, "ping_timeout": 10}
-                if getattr(self.config, "proxy", ""):
-                    parsed = urlparse(self.config.proxy)
-                    if parsed.hostname:
-                        run_kwargs["http_proxy_host"] = parsed.hostname
-                        run_kwargs["http_proxy_port"] = parsed.port or 8080
-                        if parsed.username:
-                            run_kwargs["http_proxy_auth"] = (parsed.username, parsed.password or "")
-
-                wst = threading.Thread(
-                    target=lambda: self._ws.run_forever(**run_kwargs),
-                    name=f"ws-{self.symbol}",
-                    daemon=True,
-                )
-                wst.start()
-                self.last_candle_time = time.time()
-
-                while not self.stop_event.is_set():
-                    time.sleep(2)
-                    if ws_closed_event.is_set() or not wst.is_alive():
-                        log.info(f"[{self.symbol}] WebSocket disconnected — reconnecting...")
-                        break
-                    elapsed = time.time() - self.last_candle_time
-                    if elapsed > self.config.watchdog_timeout_sec:
-                        log.warning(f"[{self.symbol}] Watchdog: No candle data in {int(elapsed)}s — reconnecting...")
-                        break
-
-            except Exception as e:
-                log.error(f"[{self.symbol}] WebSocket connection error: {e}")
-
-            finally:
-                if self._ws:
-                    try:
-                        self._ws.close()
-                    except Exception:
-                        pass
-                if wst and wst.is_alive():
-                    wst.join(timeout=2.0)
-
-            session_duration = time.time() - connect_start_time
-            if not received_any_message and session_duration < 10.0:
-                consecutive_ws_failures += 1
-            else:
-                consecutive_ws_failures = 0
-
-            if not self.stop_event.is_set():
-                log.info(f"[{self.symbol}] Reconnecting WebSocket in 3 seconds...")
-                self.stop_event.wait(3.0)
-
-        log.info(f"[{self.symbol}] Bot run loop terminated")
-
-    def run_rest_polling(self, fallback_duration_sec: int = 300) -> None:
-        """Resilient REST Polling Fallback checking Binance every 5 seconds."""
-        start_time = time.time()
-        last_processed_ts = self.market_data.last_candle_ts
-        log.info(f"[{self.symbol}] REST Polling active (checking every 5s)...")
-
-        while not self.stop_event.is_set():
-            if time.time() - start_time >= fallback_duration_sec:
-                log.info(f"[{self.symbol}] REST Polling period elapsed. Retrying WebSocket stream...")
-                break
-
-            try:
-                candle = self.market_data.fetch_latest_closed_candle()
-                if candle is not None:
-                    candle_ts, open_p, high, low, close, vol = candle
-                    if candle_ts > last_processed_ts:
-                        last_processed_ts = candle_ts
-                        self.on_kline(
-                            open_p=open_p,
-                            high=high,
-                            low=low,
-                            close=close,
-                            volume=vol,
-                            timestamp=candle_ts,
-                        )
-            except Exception as e:
-                log.warning(f"[{self.symbol}] REST Polling error: {e}")
-
-            self.stop_event.wait(5.0)
+        self.ws_client = BinanceWebSocketClient(
+            symbol=self.symbol,
+            ws_base_url=str(getattr(self.config, "ws_base_url", "wss://fstream.binance.com")),
+            depth_speed=str(getattr(self.config, "depth_stream_speed", "100ms")),
+            intervals=tuple(getattr(self.config, "context_intervals", ("1m", "5m", "15m"))),
+            proxy=str(getattr(self.config, "proxy", "")),
+            on_event=self.process_event,
+            on_reconnect=self.market_data.sync_order_book_snapshot,
+        )
+        self.ws_client.run_forever()
 
     def stop(self) -> None:
-        """Signals graceful shutdown and closes database connection."""
-        log.info(f"[{self.symbol}] Stopping bot...")
         self.stop_event.set()
-        if self._ws:
-            try:
-                self._ws.close()
-            except Exception:
-                pass
-        try:
-            self.db.close()
-        except Exception:
-            pass
+        if self.ws_client is not None:
+            self.ws_client.stop()

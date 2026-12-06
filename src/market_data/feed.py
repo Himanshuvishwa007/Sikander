@@ -1,19 +1,28 @@
 """
-Market Data Platform (Binance API Real-Time & Historical Ingestion).
-Decouples historical kline preloading, candle parsing, indicator tracking,
-and relational candle storage from signal generation and execution.
+Market Data Engine — REST Snapshot Reconciliation, Sequence-Validated L2 Book & Event Normalization.
 """
 
 import logging
-from typing import Optional, Any, List, Tuple
-from src.indicators import IndicatorTracker, IndicatorValues
+import threading
+from typing import Optional, Any, Dict, List, Tuple
+
+from src.market_data.orderbook import (
+    LocalOrderBook,
+    BookSnapshotEvent,
+    DepthUpdateEvent,
+    TradeEvent,
+    CandleEvent,
+    NormalizedEvent,
+    normalize_binance_event,
+)
 
 log = logging.getLogger("Sikander.MarketData")
 
 
-class MarketDataPlatform:
+class MarketDataEngine:
     """
-    Real-time and historical market data ingestion layer backed by Binance Futures API.
+    Centralizes exchange event normalization, L2 order book sequence validation,
+    REST snapshot reconciliation, and multi-resolution candle preloading.
     """
 
     def __init__(
@@ -21,84 +30,142 @@ class MarketDataPlatform:
         symbol: str,
         config: Any,
         exchange: Any,
-        indicators: Optional[IndicatorTracker] = None,
         db: Optional[Any] = None,
     ):
         self.symbol = symbol.upper()
         self.config = config
         self.exchange = exchange
         self.db = db
-        self.indicators = indicators or IndicatorTracker(
-            vwap_period=config.vwap_period,
-            band_multiplier=config.vwap_band_mult,
-            rsi_period=config.rsi_period,
-            adx_period=config.adx_period,
-            ema_period=config.ema_slow_period,
-            ema_fast_period=config.ema_fast_period,
-            ema_macro_period=getattr(config, "ema_macro_period", 288),
-            ema_slope_lookback=getattr(config, "ema_slope_lookback", 12),
+        self.book = LocalOrderBook(
+            symbol=self.symbol,
+            max_levels=max(int(getattr(config, "depth_levels", 10)) * 5, 50),
         )
+        self._sync_lock = threading.Lock()
+        self.events_processed: int = 0
+        self.resync_count: int = 0
+        self.last_trade: Optional[TradeEvent] = None
         self.last_candle_ts: int = 0
 
-    def preload_history(self, limit: Optional[int] = None) -> IndicatorValues:
-        """Fetches historical klines from Binance REST API and warms up strictly closed candles."""
-        lookback = limit or self.config.vwap_period
-        log.info(f"[{self.symbol}] [MarketData] Preloading {lookback} historical candles ({self.config.interval})...")
-        klines = self.exchange.fetch_klines(
-            symbol=self.symbol,
-            interval=self.config.interval,
-            limit=lookback + 1,
-        )
-        # Exclude the trailing currently-forming (unclosed) candle so indicators stay strictly causal
-        closed_klines = klines[:-1] if klines and len(klines) > 1 else klines
-        vals = self.indicators.warmup(closed_klines)
-        if closed_klines:
-            last_k = closed_klines[-1]
-            if isinstance(last_k, (list, tuple)) and len(last_k) > 0:
-                self.last_candle_ts = int(last_k[0])
-        return vals
+    def sync_order_book_snapshot(self) -> Optional[BookSnapshotEvent]:
+        """Fetches authoritative REST L2 snapshot and applies sequence-bridged diff catch-up."""
+        with self._sync_lock:
+            limit = int(getattr(self.config, "depth_snapshot_limit", 1000))
+            raw_snap = self.exchange.fetch_order_book(symbol=self.symbol, limit=limit)
+            snap = normalize_binance_event(raw_snap, default_symbol=self.symbol)
+            if not isinstance(snap, BookSnapshotEvent):
+                return None
+            drained = self.book.apply_snapshot(snap)
+            self.resync_count += 1
+            log.info(
+                f"[{self.symbol}] [MarketData] Book synced | lastUpdateId={snap.last_update_id} | "
+                f"bid={self.book.best_bid} ask={self.book.best_ask} | drained={drained}"
+            )
+            if self.db is not None and getattr(self.config, "record_ticks", False):
+                self._persist_book(snap.timestamp_ms or self.book.last_event_ts_ms)
+            return snap
 
-    def ingest_candle(
-        self,
-        open_p: float,
-        high: float,
-        low: float,
-        close: float,
-        volume: float,
-        timestamp: Optional[int] = None,
-        persist: bool = True,
-    ) -> IndicatorValues:
-        """Processes a single closed candle, updates indicators causally, and persists to storage."""
-        if timestamp is not None:
-            self.last_candle_ts = int(timestamp)
+    def preload_context_klines(self) -> Dict[str, List[CandleEvent]]:
+        """Preloads 1m, 5m, and 15m historical klines from Binance REST for the Context Engine."""
+        intervals = getattr(self.config, "context_intervals", ("1m", "5m", "15m"))
+        out: Dict[str, List[CandleEvent]] = {}
+        for iv in intervals:
+            try:
+                raw_klines = self.exchange.fetch_klines(symbol=self.symbol, interval=iv, limit=300)
+                closed_klines = raw_klines[:-1] if raw_klines and len(raw_klines) > 1 else raw_klines
+                parsed: List[CandleEvent] = []
+                for k in closed_klines:
+                    if isinstance(k, (list, tuple)) and len(k) >= 6:
+                        parsed.append(
+                            CandleEvent(
+                                symbol=self.symbol,
+                                interval=iv,
+                                open_time_ms=int(k[0]),
+                                close_time_ms=int(k[6]) if len(k) > 6 else int(k[0]),
+                                open=float(k[1]),
+                                high=float(k[2]),
+                                low=float(k[3]),
+                                close=float(k[4]),
+                                volume=float(k[5]),
+                                is_closed=True,
+                            )
+                        )
+                out[iv] = parsed
+                if parsed:
+                    self.last_candle_ts = max(self.last_candle_ts, parsed[-1].open_time_ms)
+            except Exception as e:
+                log.warning(f"[{self.symbol}] Context preload failed for {iv}: {e}")
+                out[iv] = []
+        return out
 
-        vals = self.indicators.update(
-            close=close,
-            volume=volume,
-            high=high,
-            low=low,
-            open_price=open_p,
-        )
-        if persist and self.db is not None:
-            ts = int(timestamp) if timestamp is not None else self.indicators.candle_count
-            self.db.record_candle(ts, self.symbol, open_p, high, low, close, volume)
-        return vals
-
-    def fetch_latest_closed_candle(self) -> Optional[Tuple[int, float, float, float, float, float]]:
-        """Polls Binance REST API for the most recently closed candle."""
-        klines = self.exchange.fetch_klines(
-            symbol=self.symbol,
-            interval=self.config.interval,
-            limit=3,
-        )
-        if not klines or len(klines) < 2:
+    def process_raw_event(self, raw: Dict[str, Any]) -> Optional[NormalizedEvent]:
+        """Normalizes raw JSON event, updates L2 order book / trade state, and triggers resync on gap."""
+        evt = normalize_binance_event(raw, default_symbol=self.symbol)
+        if evt is None:
             return None
-        closed_k = klines[-2]
-        return (
-            int(closed_k[0]),
-            float(closed_k[1]),
-            float(closed_k[2]),
-            float(closed_k[3]),
-            float(closed_k[4]),
-            float(closed_k[5]),
+
+        self.events_processed += 1
+
+        if isinstance(evt, DepthUpdateEvent):
+            applied = self.book.process_depth_update(evt)
+            if self.book.needs_resync and self.exchange is not None:
+                log.warning(f"[{self.symbol}] [MarketData] Sequence gap detected — triggering REST snapshot resync")
+                try:
+                    self.sync_order_book_snapshot()
+                except Exception as e:
+                    log.error(f"[{self.symbol}] REST resync failed: {e}")
+                return evt if self.book.synced else None
+            if not applied:
+                return None
+            if self.db is not None and getattr(self.config, "record_ticks", False):
+                self._persist_book(evt.timestamp_ms)
+            return evt
+
+        if isinstance(evt, BookSnapshotEvent):
+            self.book.apply_snapshot(evt)
+            if self.db is not None and getattr(self.config, "record_ticks", False):
+                self._persist_book(evt.timestamp_ms)
+            return evt
+
+        if isinstance(evt, TradeEvent):
+            self.last_trade = evt
+            if self.db is not None and getattr(self.config, "record_ticks", False):
+                self.db.record_agg_trade(
+                    timestamp_ms=evt.timestamp_ms,
+                    symbol=self.symbol,
+                    trade_id=evt.trade_id,
+                    price=evt.price,
+                    qty=evt.qty,
+                    is_buyer_maker=evt.is_buyer_maker,
+                )
+            return evt
+
+        if isinstance(evt, CandleEvent):
+            if evt.is_closed:
+                self.last_candle_ts = max(self.last_candle_ts, evt.open_time_ms)
+            return evt
+
+        return evt
+
+    def _persist_book(self, ts_ms: int) -> None:
+        if self.db is None or not self.book.synced:
+            return
+        bb, ba = self.book.best_bid, self.book.best_ask
+        if bb is None or ba is None:
+            return
+        k = int(getattr(self.config, "depth_levels", 10))
+        bids, asks = self.book.top_levels(k)
+        self.db.record_orderbook_snapshot(
+            timestamp_ms=ts_ms,
+            symbol=self.symbol,
+            last_update_id=self.book.last_update_id,
+            best_bid=bb[0],
+            best_bid_qty=bb[1],
+            best_ask=ba[0],
+            best_ask_qty=ba[1],
+            bids=bids,
+            asks=asks,
         )
+
+
+# Clean alias for legacy imports
+MarketDataPlatform = MarketDataEngine

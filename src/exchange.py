@@ -182,14 +182,63 @@ class BinanceExchange:
         """Fetches historical klines for indicator preloading."""
         return self.client.futures_klines(symbol=symbol, interval=interval, limit=limit)
 
-    def create_market_order(self, symbol: str, side: str, qty: float) -> Dict[str, Any]:
-        """Executes a market entry order."""
-        return self.client.futures_create_order(
-            symbol=symbol,
-            side=side,
-            type="MARKET",
-            quantity=qty
-        )
+    def fetch_order_book(self, symbol: str, limit: int = 1000) -> Dict[str, Any]:
+        """Fetches REST L2 order book snapshot for sequence-validated local book sync."""
+        return self.client.futures_order_book(symbol=symbol, limit=limit)
+
+    def create_market_order(self, symbol: str, side: str, qty: float, reduce_only: bool = False) -> Dict[str, Any]:
+        """Executes a market order (entry or reduce-only exit)."""
+        kwargs: Dict[str, Any] = {
+            "symbol": symbol,
+            "side": side,
+            "type": "MARKET",
+            "quantity": qty,
+        }
+        if reduce_only:
+            kwargs["reduceOnly"] = True
+        return self.client.futures_create_order(**kwargs)
+
+    def create_limit_order(
+        self,
+        symbol: str,
+        side: str,
+        qty: float,
+        price: float,
+        time_in_force: str = "GTX",
+        reduce_only: bool = False,
+    ) -> Dict[str, Any]:
+        """Executes a LIMIT order (default Post-Only GTX maker) on Binance USDT-M Futures."""
+        kwargs: Dict[str, Any] = {
+            "symbol": symbol,
+            "side": side,
+            "type": "LIMIT",
+            "timeInForce": time_in_force,
+            "quantity": qty,
+            "price": str(self.round_price(symbol, price)),
+        }
+        if reduce_only:
+            kwargs["reduceOnly"] = True
+        return self.client.futures_create_order(**kwargs)
+
+    def get_order_status(self, symbol: str, order_id: str) -> Dict[str, Any]:
+        """Fetches standard order state (NEW, PARTIALLY_FILLED, FILLED, CANCELED, EXPIRED)."""
+        return self.client.futures_get_order(symbol=symbol, orderId=int(order_id))
+
+    def cancel_order(self, symbol: str, order_id: str) -> Optional[Dict[str, Any]]:
+        """Cancels a standard open order by ID."""
+        try:
+            return self.client.futures_cancel_order(symbol=symbol, orderId=int(order_id))
+        except Exception as e:
+            log.warning(f"[{symbol}] Cancel standard order {order_id} error: {e}")
+            return None
+
+    def get_open_orders(self, symbol: str) -> List[Dict[str, Any]]:
+        """Fetches all open standard orders for REST reconciliation."""
+        try:
+            return self.client.futures_get_open_orders(symbol=symbol)
+        except Exception as e:
+            log.warning(f"[{symbol}] get_open_orders error: {e}")
+            return []
 
     # ==========================================
     # Binance Futures Algo Order API (/fapi/v1/algoOrder)

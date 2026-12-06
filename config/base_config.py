@@ -1,6 +1,7 @@
 import os
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Tuple
+
 
 def load_dotenv_file(filepath: str, override: bool = True):
     """Parses a .env file and populates os.environ without requiring external packages."""
@@ -20,74 +21,86 @@ def load_dotenv_file(filepath: str, override: bool = True):
         except Exception:
             pass
 
+
 @dataclass
 class BaseConfig:
-    """Core quantitative + ML trading configuration registry (Sikander Institutional Quant+ML)."""
+    """Core configuration for Sikander Event-Driven Order-Book & Microstructure Architecture."""
     app_env: str = "dev"
     symbols: List[str] = field(default_factory=lambda: ["ETHUSDT"])
-    interval: str = "5m"
+    interval: str = "1m"
     leverage: int = 3
-    strategy_mode: str = "quant_ml"
+    strategy_mode: str = "microstructure_lgbm"
 
-    # Statistical VWAP & Bands (Features + Quant Signals)
-    vwap_period: int = 288
-    vwap_band_mult: float = 1.5
+    # Event-Driven Market Data & Resolutions
+    depth_levels: int = 10
+    depth_snapshot_limit: int = 1000
+    depth_stream_speed: str = "100ms"
+    feature_windows_ms: Tuple[int, int, int] = (100, 500, 1000)
+    context_intervals: Tuple[str, str, str] = ("1m", "5m", "15m")
+    record_ticks: bool = True
 
-    # Momentum & Volatility (Features + Quant Signals)
-    rsi_period: int = 14
-    rsi_min: float = 50.0
-    rsi_max_long: float = 68.0
-    rsi_max: float = 50.0
-    rsi_min_short: float = 32.0
+    # Seconds-Long Position Targets & Hybrid Edge-Gated Execution
+    tp_bps: float = 18.0
+    sl_bps: float = 12.0
+    tp_pct_min: float = 0.0018
+    sl_pct: float = 0.0012
+    max_hold_sec: float = 30.0
+    cooldown_sec: float = 1.0
+    loss_cooldown_sec: float = 3.0
+    execution_mode: str = "hybrid"       # "hybrid", "maker_gtx", "taker_market"
+    gtx_timeout_ms: int = 1500
+    maker_fee_bps: float = 4.0           # 0.02% * 2 round-trip
+    taker_fee_bps: float = 10.0          # 0.05% * 2 round-trip
 
-    adx_period: int = 14
-    adx_range_threshold: float = 20.0
-    adx_trend_threshold: float = 30.0
-
-    # Trend Filtering EMAs (Features + Quant Signals)
-    ema_fast_period: int = 20
-    ema_slow_period: int = 200
-    ema_macro_period: int = 288
-    ema_slope_lookback: int = 12
-
-    # Independent Risk Management & Multi-Stage Trailing Stops (TP 1.4% / SL 0.9%)
-    sl_pct: float = 0.009
-    tp_pct_min: float = 0.014
-    cooldown_candles: int = 1
-    loss_cooldown_candles: int = 1
-    max_hold_candles: int = 48
-    enable_trailing_stop: bool = False
-    breakeven_trigger_pct: float = 0.011
-    breakeven_buffer_pct: float = 0.0012
-    profit_lock_trigger_pct: float = 0.0125
-    profit_lock_target_pct: float = 0.006
+    # Arbitration & Pre-Trade Risk Limits
+    max_spread_bps: float = 3.5
+    min_book_depth_usdt: float = 2500.0
+    min_depth_coverage_mult: float = 2.0
+    min_net_edge_bps: float = 1.5
+    conflict_edge_margin_bps: float = 2.0
     max_allowed_leverage: int = 10
     max_daily_loss_pct: float = 0.12
     max_drawdown_pct: float = 0.15
     max_position_notional_usdt: float = 50000.0
 
-    # Quant + Optional ML Meta-Labeling Parameters
-    use_ml_filter: bool = False
-    ml_model_path: str = "models/meta_model.joblib"
-    ml_confidence_threshold: float = 0.48
-    ml_edge_margin: float = 0.03
-    min_atr_pct: float = 0.0008
+    # ML Engine (LightGBM + Calibration)
+    use_ml_filter: bool = True
+    ml_model_path: str = "models/lgbm_meta_model.joblib"
+    ml_confidence_threshold: float = 0.54
+    ml_edge_margin: float = 0.02
 
-    # Capital Allocation (PMS)
+    # Portfolio Management (PMS)
     min_wallet_balance: float = 5.0
     wallet_risk_fraction: float = 1.0
     sim_wallet_balance: float = 100.0
 
-    # Data Storage (Portable SQLite)
+    # Legacy compatibility attributes retained cleanly for optional checks
+    vwap_period: int = 288
+    vwap_band_mult: float = 1.5
+    rsi_period: int = 14
+    adx_period: int = 14
+    ema_fast_period: int = 20
+    ema_slow_period: int = 200
+    ema_macro_period: int = 288
+    ema_slope_lookback: int = 12
+    cooldown_candles: int = 1
+    loss_cooldown_candles: int = 1
+    enable_trailing_stop: bool = False
+    breakeven_trigger_pct: float = 0.0012
+    breakeven_buffer_pct: float = 0.0002
+    profit_lock_trigger_pct: float = 0.0015
+    profit_lock_target_pct: float = 0.0008
+
+    # Data Storage (Research & Monitoring SQLite)
     db_path: str = "data/sikander.db"
 
-    # Connectivity (Market Data & EMS)
+    # Exchange Connectivity
     trading_mode: str = "paper"
-    data_feed: str = "auto"
+    data_feed: str = "ws"
     proxy: str = ""
     api_key: str = ""
     api_secret: str = ""
     base_url: str = "https://fapi.binance.com"
-    ws_base_url: str = "wss://fstream.binance.com/ws"
-    position_poll_interval: float = 3.0
-    watchdog_timeout_sec: int = 90
+    ws_base_url: str = "wss://fstream.binance.com"
+    position_poll_interval: float = 1.0
+    watchdog_timeout_sec: int = 30

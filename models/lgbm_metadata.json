@@ -1,0 +1,10 @@
+{
+  "source": "synthetic_bootstrap",
+  "samples_total": 2405,
+  "oos_samples": 722,
+  "oos_accuracy": 0.7645,
+  "oos_brier_score": 0.1729,
+  "oos_roc_auc": 0.6598,
+  "backend": "lightgbm",
+  "calibration_method": "sigmoid"
+}

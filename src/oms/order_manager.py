@@ -17,8 +17,10 @@ class OrderStatus(Enum):
     CREATED = "CREATED"
     SUBMITTED = "SUBMITTED"
     OPEN = "OPEN"
+    PARTIALLY_FILLED = "PARTIALLY_FILLED"
     FILLED = "FILLED"
     CANCELLED = "CANCELLED"
+    EXPIRED = "EXPIRED"
     REJECTED = "REJECTED"
 
 
@@ -34,6 +36,9 @@ class ManagedOrder:
     exchange_order_id: Optional[str] = None
     status: OrderStatus = OrderStatus.CREATED
     parent_order_id: Optional[str] = None
+    filled_qty: float = 0.0
+    avg_fill_price: Optional[float] = None
+    time_in_force: str = "GTC"
 
 
 class OrderManager:
@@ -56,7 +61,8 @@ class OrderManager:
         quantity: float,
         price: Optional[float] = None,
         trigger_price: Optional[float] = None,
-        parent_order_id: Optional[str] = None
+        parent_order_id: Optional[str] = None,
+        time_in_force: str = "GTC",
     ) -> ManagedOrder:
         cid = f"sik_{symbol.lower()}_{uuid.uuid4().hex[:12]}"
         order = ManagedOrder(
@@ -69,6 +75,7 @@ class OrderManager:
             trigger_price=trigger_price,
             status=OrderStatus.CREATED,
             parent_order_id=parent_order_id,
+            time_in_force=time_in_force,
         )
         self.orders[cid] = order
         self._persist(order)
@@ -79,7 +86,8 @@ class OrderManager:
         client_order_id: str,
         new_status: OrderStatus,
         exchange_order_id: Optional[str] = None,
-        fill_price: Optional[float] = None
+        fill_price: Optional[float] = None,
+        filled_qty: Optional[float] = None,
     ) -> ManagedOrder:
         order = self.orders[client_order_id]
         order.status = new_status
@@ -87,6 +95,11 @@ class OrderManager:
             order.exchange_order_id = str(exchange_order_id)
         if fill_price is not None:
             order.price = float(fill_price)
+            order.avg_fill_price = float(fill_price)
+        if filled_qty is not None:
+            order.filled_qty = float(filled_qty)
+        elif new_status == OrderStatus.FILLED and order.filled_qty <= 0:
+            order.filled_qty = order.quantity
         self._persist(order)
         return order
 

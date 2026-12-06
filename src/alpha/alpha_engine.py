@@ -1,153 +1,229 @@
 """
-Alpha Engine (Quant + ML Hybrid Meta-Labeling Signal Generator).
-1. Quantitative Multi-Regime Strategy generates candidate setups (MeanReversion, VwapBreakout, TrendPullback).
-2. ML Meta-Filter (Scikit-learn + XGBoost) evaluates P(TP 1.4% before SL 0.9%) on each Quant setup.
+Alpha Engine (Event-Driven Microstructure Sub-Signal Generator).
+Produces directional candidate signals independently across 3 microstructure alpha families:
+  1. MOMENTUM_FLOW      — Aggressive OFI + Trade Flow + Microprice + 1m Momentum alignment
+  2. ORDERBOOK_MEAN_REV — Bounded-regime price stretch countered by passive L2 OBI absorption
+  3. STAT_ZSCORE_MICRO  — Multi-scale OFI/OBI Z-score & Book-Slope statistical imbalance
+Sub-signals are NOT merged blindly; SignalArbitrator resolves conflicts and Expected Edge.
 """
 
 import logging
 from dataclasses import dataclass
-from typing import Optional, Any
+from typing import List, Optional, Any
 
-from src.indicators import IndicatorValues
-from src.ml_filter import MLMetaFilter
-from src.strategy import AdaptiveMultiRegimeStrategy, MarketRegime
+from src.context.context_engine import ContextSnapshot, MarketRegimeState
+from src.microstructure.features import MicrostructureFeatures
 
 log = logging.getLogger("Sikander.Alpha")
 
 
+@dataclass(frozen=True)
+class CandidateSignal:
+    source: str                 # "MOMENTUM_FLOW", "ORDERBOOK_MEAN_REV", "STAT_ZSCORE_MICRO"
+    side: str                   # "BUY" or "SELL"
+    raw_score: float            # Signed conviction strength (>0)
+    expected_edge_bps: float    # Estimated gross edge in basis points before fee/spread
+    horizon_sec: float          # Expected holding horizon in seconds
+    reason: str
+
+
 @dataclass
 class AlphaSignal:
-    signal: Optional[str]          # "BUY", "SELL", or None
-    quant_setup: str               # "MEAN_REVERSION", "VWAP_BREAKOUT", "TREND_PULLBACK", or "NONE"
-    regime: MarketRegime
+    signal: Optional[str]
+    quant_setup: str
+    regime: MarketRegimeState
     ml_probability: float
     ml_approved: bool
     confidence: float
+    expected_net_edge_bps: float
+    execution_mode: str
     reason: str
 
 
 class AlphaEngine:
     """
-    Institutional Alpha Engine combining Quantitative Setup Rules with ML Meta-Labeling.
-    Never relies on ML alone; Quant rules define structural edge and ML filters low-quality entries.
+    Evaluates Momentum, Mean Reversion, and Statistical Microstructure signals on live L2/trade ticks,
+    and checks seconds-long order-flow reversal exit conditions.
     """
 
-    def __init__(
-        self,
-        symbol: str,
-        config: Any,
-        ml_filter: Optional[MLMetaFilter] = None,
-        db: Optional[Any] = None,
-    ):
+    def __init__(self, symbol: str, config: Any, db: Optional[Any] = None):
         self.symbol = symbol.upper()
         self.config = config
         self.db = db
-        self.ml_filter = ml_filter or MLMetaFilter(
-            model_path=getattr(config, "ml_model_path", "models/meta_model.joblib"),
-            default_threshold=getattr(config, "ml_confidence_threshold", 0.52),
-        )
-        self.quant_strategy = AdaptiveMultiRegimeStrategy(config=config, ml_filter=self.ml_filter)
 
-    def detect_regime(self, indicators: IndicatorValues) -> MarketRegime:
-        return self.quant_strategy.detect_regime(indicators)
-
-    def generate_signal(
+    def generate_candidates(
         self,
-        close: float,
-        indicators: IndicatorValues,
-        open_price: Optional[float] = None,
-        high: Optional[float] = None,
-        low: Optional[float] = None,
-        volume: Optional[float] = None,
-    ) -> AlphaSignal:
-        """
-        Evaluates Quant setups and gates them via ML Meta-Filter.
-        Persists candidate signal evaluations to TradingDatabase.
-        """
-        regime = self.quant_strategy.detect_regime(indicators)
-        raw_side = self.quant_strategy.evaluate_quant_candidate(
-            close=close,
-            indicators=indicators,
-            open_price=open_price,
-            high=high,
-            low=low,
-            volume=volume,
+        micro: MicrostructureFeatures,
+        ctx: ContextSnapshot,
+    ) -> List[CandidateSignal]:
+        candidates: List[CandidateSignal] = []
+
+        # Baseline volatility scaler for expected edge estimation (in bps)
+        vol_scale = max(1.0, min(2.5, ctx.atr_5m_bps / 12.0))
+        tp_bps = float(getattr(self.config, "tp_bps", 18.0))
+
+        # ------------------------------------------------------------------
+        # 1. Momentum Flow Alpha (100ms/500ms OFI + Trade Flow + Microprice + 1m Momentum)
+        # ------------------------------------------------------------------
+        mom_buy = (
+            micro.ofi_500ms > 0.0
+            and micro.ofi_100ms >= 0.0
+            and micro.trade_imbalance_500ms > 0.30
+            and micro.microprice_tilt_bps > 0.15
+            and (ctx.momentum_1m_bps >= -2.0 or ctx.trend_15m_bias >= 0.0)
         )
-        setup_name = self.quant_strategy.last_setup_name
-
-        if not raw_side:
-            return AlphaSignal(
-                signal=None,
-                quant_setup="NONE",
-                regime=regime,
-                ml_probability=0.0,
-                ml_approved=False,
-                confidence=0.0,
-                reason="NO_QUANT_SETUP",
-            )
-
-        use_ml = bool(getattr(self.config, "use_ml_filter", True))
-        if use_ml and self.ml_filter is not None:
-            th = float(getattr(self.config, "ml_confidence_threshold", 0.52))
-            regime_code = self.quant_strategy.regime_to_code(regime)
-            approved, prob, reason = self.ml_filter.evaluate_trade(
-                indicators=indicators,
-                close=close,
-                volume=volume if volume is not None else 0.0,
-                side=raw_side,
-                threshold=th,
-                regime_code=regime_code,
-            )
-        else:
-            approved, prob, reason = True, 1.0, "QUANT_ONLY (ML filter disabled)"
-
-        if self.db is not None:
-            self.db.record_signal(
-                symbol=self.symbol,
-                quant_setup=setup_name,
-                quant_side=raw_side,
-                ml_probability=prob,
-                approved=approved,
-                reason=reason,
-                close_price=close,
-            )
-
-        if approved:
-            log.info(
-                f"[{self.symbol}] [ALPHA] APPROVED {raw_side} | Setup={setup_name} | "
-                f"Regime={regime.value} | {reason}"
-            )
-        else:
-            log.info(
-                f"[{self.symbol}] [ALPHA] VETOED {raw_side} | Setup={setup_name} | "
-                f"Regime={regime.value} | {reason}"
-            )
-
-        return AlphaSignal(
-            signal=raw_side if approved else None,
-            quant_setup=setup_name,
-            regime=regime,
-            ml_probability=prob,
-            ml_approved=approved,
-            confidence=prob,
-            reason=reason,
+        mom_sell = (
+            micro.ofi_500ms < 0.0
+            and micro.ofi_100ms <= 0.0
+            and micro.trade_imbalance_500ms < -0.30
+            and micro.microprice_tilt_bps < -0.15
+            and (ctx.momentum_1m_bps <= 2.0 or ctx.trend_15m_bias <= 0.0)
         )
+        if mom_buy:
+            score = min(3.0, abs(micro.trade_imbalance_500ms) * 1.4 + micro.microprice_tilt_bps * 0.5 + max(0.0, micro.obi_l5))
+            edge = min(tp_bps, 6.0 + score * 4.5 * vol_scale)
+            candidates.append(
+                CandidateSignal(
+                    source="MOMENTUM_FLOW",
+                    side="BUY",
+                    raw_score=score,
+                    expected_edge_bps=edge,
+                    horizon_sec=float(getattr(self.config, "max_hold_sec", 30.0)),
+                    reason=f"OFI500={micro.ofi_500ms:.2f} TFlow500={micro.trade_imbalance_500ms:.2f} Tilt={micro.microprice_tilt_bps:+.2f}bps",
+                )
+            )
+        elif mom_sell:
+            score = min(3.0, abs(micro.trade_imbalance_500ms) * 1.4 + abs(micro.microprice_tilt_bps) * 0.5 + max(0.0, -micro.obi_l5))
+            edge = min(tp_bps, 6.0 + score * 4.5 * vol_scale)
+            candidates.append(
+                CandidateSignal(
+                    source="MOMENTUM_FLOW",
+                    side="SELL",
+                    raw_score=score,
+                    expected_edge_bps=edge,
+                    horizon_sec=float(getattr(self.config, "max_hold_sec", 30.0)),
+                    reason=f"OFI500={micro.ofi_500ms:.2f} TFlow500={micro.trade_imbalance_500ms:.2f} Tilt={micro.microprice_tilt_bps:+.2f}bps",
+                )
+            )
 
-    def check_regime_exit(
+        # ------------------------------------------------------------------
+        # 2. Short-Term Mean Reversion (L2 Absorption + Stretched 1s/15m Deviation)
+        # ------------------------------------------------------------------
+        is_non_extreme_trend = ctx.regime_5m in (MarketRegimeState.RANGING, MarketRegimeState.NEUTRAL) or abs(ctx.vwap_zscore_15m) > 1.2
+        if is_non_extreme_trend:
+            mr_buy = (
+                (micro.ret_1s_bps < -2.5 or ctx.vwap_zscore_15m < -1.5)
+                and micro.obi_l5 > 0.25
+                and micro.depth_imbalance > 0.20
+                and micro.trade_imbalance_100ms > -0.20
+            )
+            mr_sell = (
+                (micro.ret_1s_bps > 2.5 or ctx.vwap_zscore_15m > 1.5)
+                and micro.obi_l5 < -0.25
+                and micro.depth_imbalance < -0.20
+                and micro.trade_imbalance_100ms < 0.20
+            )
+            if mr_buy:
+                score = min(3.0, micro.obi_l5 * 1.5 + micro.depth_imbalance * 1.2 + abs(min(0.0, micro.ret_1s_bps)) * 0.15)
+                edge = min(tp_bps, 5.5 + score * 4.0 * vol_scale)
+                candidates.append(
+                    CandidateSignal(
+                        source="ORDERBOOK_MEAN_REV",
+                        side="BUY",
+                        raw_score=score,
+                        expected_edge_bps=edge,
+                        horizon_sec=float(getattr(self.config, "max_hold_sec", 30.0)),
+                        reason=f"Ret1s={micro.ret_1s_bps:+.2f}bps OBI5={micro.obi_l5:+.2f} DepthImb={micro.depth_imbalance:+.2f}",
+                    )
+                )
+            elif mr_sell:
+                score = min(3.0, (-micro.obi_l5) * 1.5 + (-micro.depth_imbalance) * 1.2 + abs(max(0.0, micro.ret_1s_bps)) * 0.15)
+                edge = min(tp_bps, 5.5 + score * 4.0 * vol_scale)
+                candidates.append(
+                    CandidateSignal(
+                        source="ORDERBOOK_MEAN_REV",
+                        side="SELL",
+                        raw_score=score,
+                        expected_edge_bps=edge,
+                        horizon_sec=float(getattr(self.config, "max_hold_sec", 30.0)),
+                        reason=f"Ret1s={micro.ret_1s_bps:+.2f}bps OBI5={micro.obi_l5:+.2f} DepthImb={micro.depth_imbalance:+.2f}",
+                    )
+                )
+
+        # ------------------------------------------------------------------
+        # 3. Statistical Z-Score Signal (Multi-scale OFI/OBI Z-score + Book Slope)
+        # ------------------------------------------------------------------
+        stat_buy = (
+            micro.ofi_zscore_1s > 1.6
+            and micro.obi_zscore_1s > 1.0
+            and micro.book_slope_imbalance > 0.10
+            and micro.trade_intensity_1s >= 2.0
+        )
+        stat_sell = (
+            micro.ofi_zscore_1s < -1.6
+            and micro.obi_zscore_1s < -1.0
+            and micro.book_slope_imbalance < -0.10
+            and micro.trade_intensity_1s >= 2.0
+        )
+        if stat_buy:
+            score = min(3.0, (micro.ofi_zscore_1s + micro.obi_zscore_1s) * 0.5 + micro.book_slope_imbalance)
+            edge = min(tp_bps, 6.5 + score * 4.2 * vol_scale)
+            candidates.append(
+                CandidateSignal(
+                    source="STAT_ZSCORE_MICRO",
+                    side="BUY",
+                    raw_score=score,
+                    expected_edge_bps=edge,
+                    horizon_sec=float(getattr(self.config, "max_hold_sec", 30.0)),
+                    reason=f"OFI_Z={micro.ofi_zscore_1s:+.2f} OBI_Z={micro.obi_zscore_1s:+.2f} SlopeImb={micro.book_slope_imbalance:+.2f}",
+                )
+            )
+        elif stat_sell:
+            score = min(3.0, abs(micro.ofi_zscore_1s + micro.obi_zscore_1s) * 0.5 + abs(micro.book_slope_imbalance))
+            edge = min(tp_bps, 6.5 + score * 4.2 * vol_scale)
+            candidates.append(
+                CandidateSignal(
+                    source="STAT_ZSCORE_MICRO",
+                    side="SELL",
+                    raw_score=score,
+                    expected_edge_bps=edge,
+                    horizon_sec=float(getattr(self.config, "max_hold_sec", 30.0)),
+                    reason=f"OFI_Z={micro.ofi_zscore_1s:+.2f} OBI_Z={micro.obi_zscore_1s:+.2f} SlopeImb={micro.book_slope_imbalance:+.2f}",
+                )
+            )
+
+        return candidates
+
+    def check_microstructure_exit(
         self,
         side: str,
-        setup_name: str,
-        indicators: IndicatorValues,
-        bars_held: int,
+        micro: MicrostructureFeatures,
+        held_sec: float,
         entry_price: float,
-        current_price: float,
     ) -> Optional[str]:
-        """Delegates behavior-change / regime-invalidation exit checks to the Quant strategy."""
-        return self.quant_strategy.evaluate_regime_exit(
-            side=side,
-            setup_name=setup_name,
-            indicators=indicators,
-            bars_held=bars_held,
-            entry_price=entry_price,
-            current_price=current_price,
+        """
+        Seconds-long exit discipline:
+          1. Exit on max holding duration (`max_hold_sec`).
+          2. Exit early if OFI + OBI + Trade Flow sharply reverse against an underwater trade.
+        """
+        max_hold = float(getattr(self.config, "max_hold_sec", 30.0))
+        if max_hold > 0 and held_sec >= max_hold:
+            return f"HORIZON_EXIT ({held_sec:.1f}s >= {max_hold:.1f}s)"
+
+        if entry_price <= 0 or held_sec < 2.0:
+            return None
+
+        unr_bps = (
+            ((micro.mid_price - entry_price) / entry_price) * 10000.0
+            if side == "BUY"
+            else ((entry_price - micro.mid_price) / entry_price) * 10000.0
         )
+        if unr_bps > -3.0:
+            return None
+
+        if side == "BUY" and micro.ofi_500ms < 0 and micro.obi_l5 < -0.35 and micro.trade_imbalance_500ms < -0.45:
+            return f"MICRO_FLOW_FLIP_BEAR (OBI5={micro.obi_l5:+.2f}, TFlow500={micro.trade_imbalance_500ms:+.2f})"
+        if side == "SELL" and micro.ofi_500ms > 0 and micro.obi_l5 > 0.35 and micro.trade_imbalance_500ms > 0.45:
+            return f"MICRO_FLOW_FLIP_BULL (OBI5={micro.obi_l5:+.2f}, TFlow500={micro.trade_imbalance_500ms:+.2f})"
+
+        return None

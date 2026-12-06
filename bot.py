@@ -1,5 +1,5 @@
 """
-Sikander Institutional Quant + ML Trading Engine — Production CLI Entrypoint.
+Sikander Event-Driven Order-Book & Microstructure Trading System — CLI Entrypoint.
 Supports Dev (Paper), Test (Testnet), and Prod (Live Binance Futures) environments.
 """
 
@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import get_config
 from src.exchange import BinanceExchange
 from src.engine import SikanderEngine
-from src.ml_filter import MLMetaFilter
+from src.ml.lgbm_engine import LightGBMMetaEngine
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,19 +25,19 @@ log = logging.getLogger("Sikander.Main")
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Sikander Institutional Quant + ML Algorithmic Trading System")
+    parser = argparse.ArgumentParser(description="Sikander Event-Driven Microstructure Trading System")
     parser.add_argument("--env", type=str, default="dev", choices=["dev", "test", "prod"],
                         help="Target deployment environment (default: dev)")
     parser.add_argument("--mode", type=str, default=None, choices=["live", "testnet", "paper"],
-                        help="Execution mode (overrides environment default)")
+                        help="Execution mode override")
     parser.add_argument("--symbol", type=str, default=None,
-                        help="Trading symbol pair (overrides env SYMBOL)")
+                        help="Trading symbol pair override")
     parser.add_argument("--leverage", type=int, default=None,
-                        help="Futures margin leverage (overrides env LEVERAGE)")
+                        help="Futures margin leverage override")
     parser.add_argument("--threshold", type=float, default=None,
-                        help="ML Meta-Filter confidence threshold (overrides env ML_CONFIDENCE_THRESHOLD)")
+                        help="Calibrated LightGBM threshold override")
     parser.add_argument("--feed", type=str, default=None, choices=["auto", "ws", "rest"],
-                        help="Market data ingestion feed (overrides env FEED_MODE)")
+                        help="Market data feed override")
     return parser.parse_args()
 
 
@@ -56,15 +56,14 @@ def main():
     if args.feed:
         config.data_feed = args.feed
 
-    rr = config.tp_pct_min / config.sl_pct if config.sl_pct else 0.0
-    log.info("=" * 76)
-    log.info(f" SIKANDER QUANT + ML INSTITUTIONAL ENGINE — INITIALIZING [{config.app_env.upper()}]")
-    log.info(f" Symbol: {config.symbols[0]} | Mode: {config.trading_mode.upper()} | Leverage: {config.leverage}x")
-    log.info(f" Alpha: Quant Multi-Regime + ML Meta-Filter ({config.strategy_mode.upper()}) | Feed: {config.data_feed.upper()}")
-    log.info(f" Risk: TP=+{config.tp_pct_min*100:.1f}% | SL=-{config.sl_pct*100:.1f}% (R:R={rr:.2f}:1)")
-    log.info(f" Trailing: BreakEven @ +{config.breakeven_trigger_pct*100:.1f}%, ProfitLock @ +{config.profit_lock_trigger_pct*100:.2f}%")
-    log.info(f" ML Meta-Filter Threshold: {config.ml_confidence_threshold*100:.1f}% | Storage: {config.db_path}")
-    log.info("=" * 76)
+    symbol = config.symbols[0]
+    log.info("=" * 80)
+    log.info(f" SIKANDER EVENT-DRIVEN MICROSTRUCTURE ENGINE — INITIALIZING [{config.app_env.upper()}]")
+    log.info(f" Symbol: {symbol} | Mode: {config.trading_mode.upper()} | Leverage: {config.leverage}x")
+    log.info(f" Execution: {config.execution_mode.upper()} (Maker={config.maker_fee_bps}bps, Taker={config.taker_fee_bps}bps)")
+    log.info(f" Horizon: TP=+{config.tp_bps}bps / SL=-{config.sl_bps}bps | MaxHold={config.max_hold_sec}s")
+    log.info(f" ML Engine: LightGBM + Calibration ({config.ml_model_path}) | DB: {config.db_path}")
+    log.info("=" * 80)
 
     exchange = BinanceExchange(
         api_key=config.api_key,
@@ -74,32 +73,27 @@ def main():
         proxy=getattr(config, "proxy", "") or None,
     )
 
-    ml_filter = MLMetaFilter(
+    ml_engine = LightGBMMetaEngine(
         model_path=config.ml_model_path,
         default_threshold=config.ml_confidence_threshold,
     )
 
     engine = SikanderEngine(
-        symbol=config.symbols[0],
+        symbol=symbol,
         config=config,
         exchange=exchange,
-        ml_filter=ml_filter,
+        ml_engine=ml_engine,
     )
 
-    def handle_shutdown(signum, frame):
-        log.info("Received shutdown signal. Stopping Sikander engine gracefully...")
+    def _shutdown(signum, frame):
+        log.info("Shutdown signal received — flattening/cancelling open orders...")
         engine.stop()
         sys.exit(0)
 
-    signal.signal(signal.SIGINT, handle_shutdown)
-    signal.signal(signal.SIGTERM, handle_shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
 
-    log.info(f"[{config.symbols[0]}] Starting autonomous Quant + ML trading loop...")
-    try:
-        engine.start()
-    except KeyboardInterrupt:
-        log.info("KeyboardInterrupt caught. Shutting down...")
-        engine.stop()
+    engine.start()
 
 
 if __name__ == "__main__":

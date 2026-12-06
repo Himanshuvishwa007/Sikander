@@ -1,294 +1,231 @@
 """
-Sikander Institutional Quant Backtester & Performance Auditor.
-Simulates historical Binance 5m candles WITH realistic Binance Futures taker fees (0.08% round-trip),
-Independent Risk Management (TP +1.4% / SL -0.9% + 2-stage trailing stops + 1h post-loss cooldown),
-multi-dimensional behavioral setups (TrendRallyPullback + VolumeExhaustionFade),
-behavior-change Regime-Shift Exit, and optional ML Meta-Filter comparison.
+Sikander Event-Driven Microstructure Replay Backtester & Performance Auditor.
+Replays recorded SQLite L2 order-book snapshots + aggTrade ticks (or realistic synthetic
+multi-regime L2 tick streams when offline) sequentially through ALL layers:
+  LocalOrderBook -> MicrostructureEngine (100ms/500ms/1s) -> ContextEngine (1m/5m/15m) ->
+  AlphaEngine -> Calibrated LightGBM -> SignalArbitrator -> Risk Liquidity Checks -> Hybrid Execution.
 """
 
-import sys
 import os
-import json
+import sys
 import argparse
-from typing import Dict, Any, List, Optional
-import numpy as np
+from typing import Dict, Any, List, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from config.base_config import BaseConfig
-from src.indicators import IndicatorTracker
-from src.strategy import AdaptiveMultiRegimeStrategy
-from src.ml_filter import MLMetaFilter
+from src.market_data.orderbook import LocalOrderBook
+from src.microstructure.features import MicrostructureEngine
+from src.context.context_engine import ContextEngine
+from src.alpha.alpha_engine import AlphaEngine
+from src.ml.lgbm_engine import LightGBMMetaEngine, MLPredictionResult
+from src.arbitration.arbitrator import SignalArbitrator
 from src.risk.risk_engine import IndependentRiskEngine
-from src.research.quant_research import compute_quant_metrics
+from scripts.train_lgbm_model import generate_synthetic_tick_stream, load_sqlite_event_stream
 
 
-def run_simulation(
-    candles: List[List[Any]],
+def run_event_replay(
+    events: List[Tuple[str, Any]],
     config: BaseConfig,
-    use_ml: Optional[bool] = None,
-    ml_filter: Optional[MLMetaFilter] = None,
-    fee_rt: float = 0.0008,
-    eval_start_idx: int = 300,
-    max_hold_bars: Optional[int] = None,
-    strategy_type: Optional[str] = None,
+    symbol: str = "ETHUSDT",
+    ml_engine: Any = None,
 ) -> Dict[str, Any]:
-    """
-    Executes a realistic candle-by-candle simulation with 100% live parity:
-      - Multi-dimensional Quant setups (Bollinger, RSI, EMA, MFI, Stochastic, VolumeExhaustion)
-      - Optional ML Meta-Filter gating
-      - Risk Engine TP +1.4% / SL -0.9% + 48-bar (4h) horizon time-stop
-      - Behavior-change Regime-Shift Exit on trend trades
-      - Post-loss cooldown (loss_cooldown_candles) and Binance 0.08% round-trip fees
-    """
-    if max_hold_bars is None:
-        max_hold_bars = int(getattr(config, "max_hold_candles", 48))
-    if strategy_type == "legacy":
-        use_ml = False
-    if use_ml is None:
-        use_ml = bool(getattr(config, "use_ml_filter", False))
-
-    tracker = IndicatorTracker(
-        vwap_period=config.vwap_period,
-        band_multiplier=config.vwap_band_mult,
-        rsi_period=config.rsi_period,
-        adx_period=config.adx_period,
-        ema_period=config.ema_slow_period,
-        ema_fast_period=config.ema_fast_period,
-        ema_macro_period=config.ema_macro_period,
-        ema_slope_lookback=config.ema_slope_lookback,
-    )
-
-    active_filter = (ml_filter or MLMetaFilter(
-        model_path=config.ml_model_path,
-        default_threshold=config.ml_confidence_threshold,
-    )) if use_ml else None
-
-    strat = AdaptiveMultiRegimeStrategy(config=config, ml_filter=active_filter)
-    risk_engine = IndependentRiskEngine(config=config)
-
-    n = len(candles)
-    indicator_list = [None] * n
-    quant_candidates: Dict[int, tuple] = {}
-    batch_indices = []
-    batch_vectors = []
-
-    shadow_warmup_idx = max(300, eval_start_idx - 3000)
-    for i, c in enumerate(candles):
-        open_p, high, low, close, vol = float(c[1]), float(c[2]), float(c[3]), float(c[4]), float(c[5])
-        vals = tracker.update(close=close, volume=vol, high=high, low=low, open_price=open_p)
-        indicator_list[i] = vals
-        if i >= shadow_warmup_idx and vals.is_complete:
-            raw_sig = strat.evaluate_quant_candidate(
-                close=close, indicators=vals, open_price=open_p, high=high, low=low, volume=vol
-            )
-            if i >= eval_start_idx and raw_sig:
-                regime = strat.last_active_regime
-                regime_code = strat.regime_to_code(regime)
-                quant_candidates[i] = (raw_sig, strat.last_setup_name, regime_code)
-                if use_ml and active_filter is not None and active_filter.is_loaded:
-                    vec = active_filter.extract_features(vals, close, vol, raw_sig, regime_code=regime_code)
-                    if vec is not None:
-                        batch_indices.append(i)
-                        batch_vectors.append(vec[0])
-
-    ml_probs: Dict[int, float] = {}
-    if use_ml and batch_vectors and active_filter is not None and active_filter.is_loaded:
-        X_batch = np.array(batch_vectors, dtype=np.float32)
-        probs = active_filter.evaluate_batch(X_batch)
-        for pos, bar_i in enumerate(batch_indices):
-            ml_probs[bar_i] = float(probs[pos])
+    book = LocalOrderBook(symbol=symbol, max_levels=30)
+    micro_eng = MicrostructureEngine(depth_levels=config.depth_levels)
+    ctx_eng = ContextEngine()
+    alpha = AlphaEngine(symbol=symbol, config=config)
+    arbitrator = SignalArbitrator(config=config)
+    risk = IndependentRiskEngine(config=config)
+    ml = ml_engine or LightGBMMetaEngine(model_path=config.ml_model_path, default_threshold=config.ml_confidence_threshold)
 
     in_trade = False
     side = None
-    setup_active = "NONE"
-    entry_price = 0.0
-    tp_target = 0.0
-    sl_target = 0.0
-    cooldown = 0
-    bars_held = 0
-    trades = []
-    th = float(getattr(config, "ml_confidence_threshold", 0.48))
-    min_atr_pct = float(getattr(config, "min_atr_pct", 0.0008))
+    setup = ""
+    exec_mode = ""
+    entry_p = 0.0
+    entry_ts_ms = 0
+    tp_p = 0.0
+    sl_p = 0.0
+    cooldown_until_ms = 0
+    trades: List[Dict[str, Any]] = []
+    conflicts_vetoed = 0
+    risk_vetoes = 0
 
-    for i in range(eval_start_idx, n):
-        c = candles[i]
-        open_p, high, low, close, vol = float(c[1]), float(c[2]), float(c[3]), float(c[4]), float(c[5])
-        vals = indicator_list[i]
+    balance = float(config.sim_wallet_balance)
+    peak_eq = balance
+    max_dd_pct = 0.0
 
-        if in_trade:
-            bars_held += 1
-            if getattr(config, "enable_trailing_stop", False):
-                best_price = high if side == "BUY" else low
-                new_sl = risk_engine.check_trailing_stop(side, entry_price, best_price, sl_target, 0.01)
-                if new_sl is not None:
-                    if side == "BUY" and new_sl > sl_target:
-                        sl_target = new_sl
-                    elif side == "SELL" and new_sl < sl_target:
-                        sl_target = new_sl
+    tp_frac = config.tp_bps / 10000.0
+    sl_frac = config.sl_bps / 10000.0
+    maker_fee_frac = config.maker_fee_bps / 10000.0
+    taker_fee_frac = config.taker_fee_bps / 10000.0
 
-            exit_p = None
-            exit_reason = None
+    for idx, (kind, evt) in enumerate(events):
+        if kind == "book":
+            book.apply_snapshot(evt)
+            micro = micro_eng.on_book_update(book, now_ms=evt.timestamp_ms)
+        else:
+            ctx_eng.on_trade(evt)
+            micro = micro_eng.on_trade(evt, book if book.synced else None)
+
+        if micro is None or not book.synced:
+            continue
+
+        if in_trade and side is not None:
+            held_sec = max(0.0, (micro.timestamp_ms - entry_ts_ms) / 1000.0)
+            ex_p = None
+            ex_reason = None
             if side == "BUY":
-                if low <= sl_target:
-                    exit_p = sl_target
-                    exit_reason = "STOP_LOSS"
-                elif high >= tp_target:
-                    exit_p = tp_target
-                    exit_reason = "TAKE_PROFIT"
+                if micro.mid_price <= sl_p:
+                    ex_p, ex_reason = sl_p, "STOP_LOSS"
+                elif micro.mid_price >= tp_p:
+                    ex_p, ex_reason = tp_p, "TAKE_PROFIT"
             else:
-                if high >= sl_target:
-                    exit_p = sl_target
-                    exit_reason = "STOP_LOSS"
-                elif low <= tp_target:
-                    exit_p = tp_target
-                    exit_reason = "TAKE_PROFIT"
+                if micro.mid_price >= sl_p:
+                    ex_p, ex_reason = sl_p, "STOP_LOSS"
+                elif micro.mid_price <= tp_p:
+                    ex_p, ex_reason = tp_p, "TAKE_PROFIT"
 
-            if exit_p is None and vals is not None:
-                reg_exit = strat.evaluate_regime_exit(
-                    side=side,
-                    setup_name=setup_active,
-                    indicators=vals,
-                    bars_held=bars_held,
-                    entry_price=entry_price,
-                    current_price=close,
-                )
-                if reg_exit:
-                    exit_p = close
-                    exit_reason = "REGIME_SHIFT_EXIT"
+            if ex_p is None:
+                rx = alpha.check_microstructure_exit(side=side, micro=micro, held_sec=held_sec, entry_price=entry_p)
+                if rx:
+                    ex_p, ex_reason = micro.mid_price, rx
 
-            if exit_p is None and max_hold_bars > 0 and bars_held >= max_hold_bars:
-                exit_p = close
-                exit_reason = "HORIZON_EXIT"
+            if ex_p is not None:
+                gross = (ex_p - entry_p) / entry_p if side == "BUY" else (entry_p - ex_p) / entry_p
+                fee_f = maker_fee_frac if exec_mode == "MAKER_GTX" else (taker_fee_frac + micro.spread_bps / 10000.0)
+                net_f = gross - fee_f
+                pnl_pct = net_f * 100.0
+                balance *= (1.0 + net_f * config.leverage)
+                peak_eq = max(peak_eq, balance)
+                dd_now = ((peak_eq - balance) / peak_eq) * 100.0 if peak_eq > 0 else 0.0
+                max_dd_pct = max(max_dd_pct, dd_now)
 
-            if exit_p is not None:
-                gross_pct = (exit_p - entry_price) / entry_price if side == "BUY" else (entry_price - exit_p) / entry_price
-                net_pct = (gross_pct - fee_rt) * 100.0
                 trades.append({
                     "side": side,
-                    "setup": setup_active,
-                    "entry_price": entry_price,
-                    "exit_price": exit_p,
-                    "gross_pct": gross_pct * 100.0,
-                    "net_pct": net_pct,
-                    "pnl_pct": net_pct,
-                    "exit_reason": exit_reason,
+                    "setup": setup,
+                    "execution_mode": exec_mode,
+                    "held_sec": round(held_sec, 2),
+                    "net_pct": pnl_pct,
+                    "exit_reason": ex_reason,
                 })
                 in_trade = False
-                loss_cool = int(getattr(config, "loss_cooldown_candles", 12))
-                cooldown = loss_cool if net_pct < 0 else config.cooldown_candles
+                cool_s = config.loss_cooldown_sec if pnl_pct < 0 else config.cooldown_sec
+                cooldown_until_ms = micro.timestamp_ms + int(cool_s * 1000)
                 continue
-
-        if cooldown > 0:
-            cooldown -= 1
             continue
 
-        cand = quant_candidates.get(i)
-        if not cand:
+        if idx < 30:
             continue
 
-        if vals and vals.atr and close > 0 and (vals.atr / close) < min_atr_pct:
+        ctx = ctx_eng.latest_context
+        cands = alpha.generate_candidates(micro=micro, ctx=ctx)
+        if not cands:
             continue
 
-        raw_sig, setup_name, _ = cand
-        if use_ml and active_filter is not None and active_filter.is_loaded:
-            prob = ml_probs.get(i, 0.5)
-            if prob < th:
-                continue
+        m_dict = micro.to_feature_dict()
+        c_dict = ctx.to_feature_dict()
+        ml_res: Dict[int, MLPredictionResult] = {
+            c_i: ml.evaluate_candidate(
+                micro_feats=m_dict,
+                context_feats=c_dict,
+                side=c.side,
+                source=c.source,
+                raw_score=c.raw_score,
+                raw_expected_edge_bps=c.expected_edge_bps,
+                tp_bps=config.tp_bps,
+                sl_bps=config.sl_bps,
+                threshold=config.ml_confidence_threshold,
+            )
+            for c_i, c in enumerate(cands)
+        }
+        decision = arbitrator.arbitrate(cands, ml_res, micro)
+        if decision.conflict_detected and not decision.approved:
+            conflicts_vetoed += 1
+        if not decision.approved or not decision.side:
+            continue
+
+        depth = micro.ask_depth_usdt_5 if decision.side == "BUY" else micro.bid_depth_usdt_5
+        notional = balance * config.leverage
+        qty = notional / micro.mid_price if micro.mid_price > 0 else 0.0
+        cool_rem = max(0.0, (cooldown_until_ms - micro.timestamp_ms) / 1000.0)
+        rc = risk.pre_trade_check(
+            symbol=symbol,
+            side=decision.side,
+            quantity=qty,
+            price=micro.mid_price,
+            balance=balance,
+            min_notional=5.0,
+            in_trade=in_trade,
+            cooldown=0,
+            exchange_position=0.0,
+            spread_bps=micro.spread_bps,
+            book_depth_usdt=depth,
+            expected_net_edge_bps=decision.expected_net_edge_bps,
+            cooldown_remaining_sec=cool_rem,
+        )
+        if not rc.approved:
+            risk_vetoes += 1
+            continue
 
         in_trade = True
-        side = raw_sig
-        setup_active = setup_name
-        entry_price = close
-        bars_held = 0
-        targets = risk_engine.calculate_targets(side, entry_price, 0.01)
-        tp_target = targets.take_profit
-        sl_target = targets.stop_loss
+        side = decision.side
+        setup = decision.source
+        exec_mode = decision.execution_mode
+        entry_p = micro.mid_price
+        entry_ts_ms = micro.timestamp_ms
+        tp_p = entry_p * (1.0 + tp_frac) if side == "BUY" else entry_p * (1.0 - tp_frac)
+        sl_p = entry_p * (1.0 - sl_frac) if side == "BUY" else entry_p * (1.0 + sl_frac)
 
-    report = compute_quant_metrics(trades, fee_rt=fee_rt)
+    wins = sum(1 for t in trades if t["net_pct"] > 0)
+    gp = sum(t["net_pct"] for t in trades if t["net_pct"] > 0)
+    gl = sum(-t["net_pct"] for t in trades if t["net_pct"] <= 0)
+    pf = gp / gl if gl > 1e-9 else (99.0 if gp > 0 else 0.0)
+    net_ret = sum(t["net_pct"] for t in trades)
+    avg_hold = (sum(t["held_sec"] for t in trades) / len(trades)) if trades else 0.0
+
     return {
-        "trades_count": report.trades_count,
-        "wins_count": report.wins_count,
-        "breakevens_count": report.breakevens_count,
-        "losses_count": report.losses_count,
-        "win_rate": report.win_rate,
-        "non_loss_rate": report.non_loss_rate,
-        "gross_return": report.gross_return_pct,
-        "fees_paid": report.fees_paid_pct,
-        "net_return": report.net_return_pct,
-        "max_drawdown": report.max_drawdown_pct,
-        "profit_factor": report.profit_factor,
-        "expectancy_pct": report.expectancy_pct,
-        "sharpe_per_trade": report.sharpe_per_trade,
+        "trades_count": len(trades),
+        "wins_count": wins,
+        "losses_count": len(trades) - wins,
+        "win_rate": (wins / len(trades) * 100.0) if trades else 0.0,
+        "profit_factor": pf,
+        "net_return": net_ret,
+        "max_drawdown": max_dd_pct,
+        "avg_hold_sec": round(avg_hold, 2),
+        "conflicts_vetoed": conflicts_vetoed,
+        "risk_vetoes": risk_vetoes,
         "trades": trades,
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Sikander Multi-Dimensional Quant Backtest Auditor (TP 1.4%% / SL 0.9%%)")
-    parser.add_argument("--dataset", type=str, default="data/ethusdt_5m_6months.json",
-                        help="Path to candle dataset JSON")
-    parser.add_argument("--threshold", type=float, default=0.48,
-                        help="ML Meta-Filter confidence threshold (default: 0.48)")
-    parser.add_argument("--fee", type=float, default=0.0008,
-                        help="Round-trip trading fee fraction (default: 0.0008 = 0.08%%)")
-    parser.add_argument("--oos", action="store_true",
-                        help="Audit strictly on the unseen 30%% Out-of-Sample period")
-    parser.add_argument("--model", type=str, default=None,
-                        help="Override ML Meta-Model path")
+    parser = argparse.ArgumentParser(description="Sikander Event-Driven Microstructure Replay Backtester")
+    parser.add_argument("--db", type=str, default="data/sikander_ticks.db")
+    parser.add_argument("--symbol", type=str, default="ETHUSDT")
+    parser.add_argument("--synthetic", action="store_true", help="Run offline synthetic multi-regime L2 replay")
     args = parser.parse_args()
 
-    if not os.path.exists(args.dataset):
-        print(f"Error: Dataset not found at {args.dataset}")
-        sys.exit(1)
-
-    with open(args.dataset, "r") as f:
-        candles = json.load(f)
-
     cfg = BaseConfig()
-    cfg.ml_confidence_threshold = args.threshold
-
-    if args.model:
-        model_path = args.model
-    elif args.oos and os.path.exists("models/meta_model_oos_eval.joblib"):
-        model_path = "models/meta_model_oos_eval.joblib"
+    if not args.synthetic and os.path.exists(args.db):
+        events = load_sqlite_event_stream(args.db, args.symbol.upper())
+        source_label = f"RECORDED SQLITE ({len(events):,} events)"
     else:
-        model_path = cfg.ml_model_path
+        events = generate_synthetic_tick_stream(symbol=args.symbol.upper(), n_steps=4000)
+        source_label = f"SYNTHETIC L2 REPLAY ({len(events):,} events)"
 
-    eval_start = int(len(candles) * 0.70) if args.oos else 300
-    period_label = f"UNSEEN 30% OOS ({len(candles) - eval_start:,} Candles)" if args.oos else f"FULL ARCHIVE ({len(candles):,} Candles)"
-
-    ml_filter = MLMetaFilter(model_path=model_path, default_threshold=args.threshold)
-
-    print("=" * 88)
-    print(f" SIKANDER MULTI-DIMENSIONAL BACKTEST | {period_label} | TP=+1.4% / SL=-0.9% | Fee={args.fee*100:.2f}%")
-    print("=" * 88)
-
-    res_quant = run_simulation(candles, cfg, use_ml=False, fee_rt=args.fee, eval_start_idx=eval_start)
-    res_hybrid = run_simulation(candles, cfg, use_ml=True, ml_filter=ml_filter, fee_rt=args.fee, eval_start_idx=eval_start)
-
-    alpha_boost = res_quant["net_return"] - res_hybrid["net_return"]
-
-    print(f"{'Metric':<35} | {'Multi-Dim Quant (Active)':<24} | {'Quant + ML Filter':<22}")
-    print("-" * 88)
-    print(f"{'Total Trades Executed':<35} | {res_quant['trades_count']:<24} | {res_hybrid['trades_count']:<22}")
-    print(f"{'Profitable Exits':<35} | {res_quant['wins_count']:<24} | {res_hybrid['wins_count']:<22}")
-    print(f"{'Break-Even Exits (Protected)':<35} | {res_quant['breakevens_count']:<24} | {res_hybrid['breakevens_count']:<22}")
-    print(f"{'Losing Exits':<35} | {res_quant['losses_count']:<24} | {res_hybrid['losses_count']:<22}")
-    print(f"{'Capital-Preserved Rate (Win+BE)':<35} | {res_quant['non_loss_rate']:<23.1f}% | {res_hybrid['non_loss_rate']:<21.1f}%")
-    print(f"{'Profit Factor':<35} | {res_quant['profit_factor']:<24.2f} | {res_hybrid['profit_factor']:<22.2f}")
-    print(f"{'Gross Return (Before Fees)':<35} | {res_quant['gross_return']:<+23.2f}% | {res_hybrid['gross_return']:<+21.2f}%")
-    print(f"{'Binance Fees Paid':<35} | -{res_quant['fees_paid']:<22.2f}% | -{res_hybrid['fees_paid']:<20.2f}%")
-    print(f"{'Net Strategy Return (After Fees)':<35} | {res_quant['net_return']:<+23.2f}% | {res_hybrid['net_return']:<+21.2f}%")
-    print(f"{'Max Drawdown':<35} | {res_quant['max_drawdown']:<23.2f}% | {res_hybrid['max_drawdown']:<21.2f}%")
-    print("-" * 88)
-    print(f"** Adaptive Multi-Engine Quant Advantage over ML-Filtered: {alpha_boost:+.2f}% **")
-    engine_mix: Dict[str, int] = {}
-    for t in res_quant["trades"]:
-        stp = t.get("setup", "UNKNOWN")
-        engine_mix[stp] = engine_mix.get(stp, 0) + 1
-    print(f"Engine Trade Breakdown: {engine_mix}")
-    print("=" * 88)
+    res = run_event_replay(events, cfg, symbol=args.symbol.upper())
+    print("=" * 82)
+    print(f" SIKANDER MICROSTRUCTURE REPLAY | {source_label}")
+    print(f" TP=+{cfg.tp_bps}bps / SL=-{cfg.sl_bps}bps | MaxHold={cfg.max_hold_sec}s | Mode={cfg.execution_mode.upper()}")
+    print("=" * 82)
+    print(f" Total Trades     : {res['trades_count']} (Wins={res['wins_count']}, Losses={res['losses_count']}, WR={res['win_rate']:.1f}%)")
+    print(f" Avg Hold Time    : {res['avg_hold_sec']:.2f}s")
+    print(f" Profit Factor    : {res['profit_factor']:.2f}")
+    print(f" Net Return       : {res['net_return']:+.2f}%")
+    print(f" Max Drawdown     : {res['max_drawdown']:.2f}%")
+    print(f" Conflicts Vetoed : {res['conflicts_vetoed']} | Liquidity/Risk Vetoes: {res['risk_vetoes']}")
+    print("=" * 82)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,3 @@
-from src.alpha.alpha_engine import AlphaEngine, AlphaSignal
+from src.alpha.alpha_engine import AlphaEngine, CandidateSignal, AlphaSignal
 
-__all__ = ["AlphaEngine", "AlphaSignal"]
+__all__ = ["AlphaEngine", "CandidateSignal", "AlphaSignal"]

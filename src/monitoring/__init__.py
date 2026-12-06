@@ -1,1 +1,3 @@
-from src.monitoring.logger import ObservabilityManager
+from src.monitoring.metrics import MetricsMonitor
+
+__all__ = ["MetricsMonitor"]

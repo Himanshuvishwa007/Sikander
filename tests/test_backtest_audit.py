@@ -1,33 +1,25 @@
 import unittest
-import os
-import json
 from config.base_config import BaseConfig
-from backtest import run_simulation
+from backtest import run_event_replay
+from scripts.train_lgbm_model import generate_synthetic_tick_stream, extract_labeled_samples
+from src.ml.lgbm_engine import LightGBMMetaEngine
 
 
 class TestBacktestAudit(unittest.TestCase):
-    def setUp(self):
-        self.repo_root = os.path.dirname(os.path.dirname(__file__))
-        self.six_month_path = os.path.join(self.repo_root, "data", "ethusdt_5m_6months.json")
-
-    def test_multi_dimensional_quant_unseen_oos_backtest(self):
-        if not os.path.exists(self.six_month_path):
-            self.skipTest("6-month dataset not found")
-
-        with open(self.six_month_path, "r") as f:
-            candles = json.load(f)
-
+    def test_event_driven_microstructure_replay_and_lgbm_pipeline(self):
         cfg = BaseConfig()
-        cfg.tp_pct_min = 0.014
-        cfg.sl_pct = 0.009
-        cfg.use_ml_filter = False
-        oos_start = int(len(candles) * 0.70)
+        events = generate_synthetic_tick_stream(symbol="ETHUSDT", n_steps=1200, seed=42)
+        X, y = extract_labeled_samples(events, "ETHUSDT", cfg)
+        self.assertGreater(len(X), 20)
 
-        res_quant = run_simulation(candles, cfg, use_ml=False, fee_rt=0.0008, eval_start_idx=oos_start)
+        model, backend = LightGBMMetaEngine.fit_calibrated_classifier(X, y, calibration_method="sigmoid")
+        self.assertIsNotNone(model)
+        self.assertIn(backend, ("lightgbm", "hist_gradient_boosting"))
 
-        self.assertGreater(res_quant["trades_count"], 100)
-        self.assertGreater(res_quant["net_return"], 0.0, f"Expected positive OOS net return, got {res_quant['net_return']}")
-        self.assertGreaterEqual(res_quant["profit_factor"], 1.0)
+        res = run_event_replay(events, cfg, symbol="ETHUSDT")
+        self.assertGreater(res["trades_count"], 5)
+        self.assertGreater(res["avg_hold_sec"], 0.0)
+        self.assertLessEqual(res["avg_hold_sec"], cfg.max_hold_sec + 1.0)
 
 
 if __name__ == "__main__":

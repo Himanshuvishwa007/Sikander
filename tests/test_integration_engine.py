@@ -1,109 +1,96 @@
 import unittest
 from unittest.mock import MagicMock
+
 from config import get_config
 from src.engine import SikanderEngine
-from src.ml_filter import MLMetaFilter
-from src.strategy import AdaptiveMultiRegimeStrategy
+from src.ml.lgbm_engine import LightGBMMetaEngine
 from src.storage.database import TradingDatabase
-from src.alpha.alpha_engine import AlphaEngine
-from src.pms.portfolio import PortfolioManager
-from src.risk.risk_engine import IndependentRiskEngine
-from src.oms.order_manager import OrderManager
-from src.ems.execution_engine import BinanceExecutionEngine
-from src.post_trade.post_trade import PostTradeSystem
 
 
 class TestIntegrationEngine(unittest.TestCase):
     def test_environment_config_factory(self):
         cfg_dev = get_config("dev")
         self.assertEqual(cfg_dev.app_env, "dev")
-        self.assertEqual(cfg_dev.trading_mode, "paper")
-        self.assertEqual(cfg_dev.strategy_mode, "quant_ml")
-        self.assertAlmostEqual(cfg_dev.tp_pct_min, 0.014)
-        self.assertAlmostEqual(cfg_dev.sl_pct, 0.009)
-
-        cfg_test = get_config("test")
-        self.assertEqual(cfg_test.app_env, "test")
-        self.assertEqual(cfg_test.trading_mode, "testnet")
-        self.assertAlmostEqual(cfg_test.tp_pct_min, 0.014)
-        self.assertAlmostEqual(cfg_test.sl_pct, 0.009)
+        self.assertEqual(cfg_dev.strategy_mode, "microstructure_lgbm")
+        self.assertEqual(cfg_dev.execution_mode, "hybrid")
+        self.assertAlmostEqual(cfg_dev.tp_bps, 18.0)
+        self.assertAlmostEqual(cfg_dev.sl_bps, 12.0)
 
         cfg_prod = get_config("prod")
         self.assertEqual(cfg_prod.app_env, "prod")
         self.assertEqual(cfg_prod.trading_mode, "live")
-        self.assertAlmostEqual(cfg_prod.tp_pct_min, 0.014)
-        self.assertAlmostEqual(cfg_prod.sl_pct, 0.009)
-        self.assertEqual(cfg_prod.data_feed, "rest")
 
-    def test_engine_quant_ml_institutional_lifecycle(self):
+    def test_event_driven_orderbook_trade_lifecycle(self):
         cfg = get_config("dev")
-        mock_exchange = MagicMock()
-        mock_exchange.get_symbol_filters.return_value = {"step": 0.001, "tick": 0.01, "min_notional": 5.0}
-        mock_exchange.get_position.return_value = 0.0
-        mock_exchange.get_balance.return_value = 100.0
-        mock_exchange.get_position_entry.return_value = 2000.0
-        mock_exchange.create_market_order.return_value = {"orderId": "mkt-100"}
-        mock_exchange.place_algo_order.side_effect = ["sl-123", "tp-456"]
+        cfg.record_ticks = True
+        cfg.use_ml_filter = False
 
-        mock_filter = MLMetaFilter(model_path="models/non_existent.joblib", default_threshold=0.52)
+        mock_ex = MagicMock()
+        mock_ex.get_symbol_filters.return_value = {"step": 0.001, "tick": 0.01, "min_notional": 5.0}
+        mock_ex.get_position.return_value = 0.0
+        mock_ex.get_balance.return_value = 500.0
+        mock_ex.get_position_entry.return_value = 2000.0
+        mock_ex.fetch_klines.return_value = [
+            [1700000000000 + i * 60000, "1998", "2002", "1997", "2000", "100", 1700000059999]
+            for i in range(25)
+        ]
+        mock_ex.fetch_order_book.return_value = {
+            "lastUpdateId": 100,
+            "bids": [["2000.00", "10.0"], ["1999.80", "12.0"], ["1999.60", "14.0"], ["1999.40", "16.0"], ["1999.20", "18.0"]],
+            "asks": [["2000.20", "10.0"], ["2000.40", "12.0"], ["2000.60", "14.0"], ["2000.80", "16.0"], ["2001.00", "18.0"]],
+        }
+        mock_ex.create_limit_order.return_value = {"orderId": "gtx-500", "status": "FILLED", "avgPrice": "2000.0", "executedQty": "0.75"}
+        mock_ex.place_algo_order.side_effect = ["sl-500", "tp-500"]
+
         db = TradingDatabase(db_path=":memory:")
-
-        engine = SikanderEngine(
-            symbol="ETHUSDT",
-            config=cfg,
-            exchange=mock_exchange,
-            ml_filter=mock_filter,
-            db=db,
-        )
-
-        # Verify all institutional subsystems are wired
-        self.assertIsInstance(engine.alpha_engine, AlphaEngine)
-        self.assertIsInstance(engine.strategy, AdaptiveMultiRegimeStrategy)
-        self.assertIsInstance(engine.pms, PortfolioManager)
-        self.assertIsInstance(engine.risk_engine, IndependentRiskEngine)
-        self.assertIsInstance(engine.oms, OrderManager)
-        self.assertIsInstance(engine.ems, BinanceExecutionEngine)
-        self.assertIsInstance(engine.post_trade, PostTradeSystem)
-
-        # Feed 34 candles with suppressed quant setup
-        for i in range(34):
-            engine.process_candle(
-                timestamp=1700000000000 + i * 300000,
-                open_p=2000.0 + i * 0.5,
-                high=2005.0 + i * 0.5,
-                low=1995.0 + i * 0.5,
-                close=2002.0 + i * 0.5,
-                volume=100.0,
+        try:
+            engine = SikanderEngine(
+                symbol="ETHUSDT",
+                config=cfg,
+                exchange=mock_ex,
+                ml_engine=LightGBMMetaEngine(model_path="models/non_existent_lgbm.joblib"),
+                db=db,
             )
-        self.assertFalse(engine.in_trade)
+            engine.preload_data()
+            self.assertTrue(engine.market_data.book.synced)
 
-        # Force a Quant candidate + ML approval to verify OMS/EMS/Risk bracket wiring
-        engine.alpha_engine.quant_strategy.evaluate_quant_candidate = lambda **kwargs: "BUY"
-        engine.alpha_engine.quant_strategy.last_setup_name = "VWAP_BREAKOUT"
-        mock_filter.evaluate_trade = lambda **kwargs: (True, 0.63, "APPROVED (ML=63.0%)")
+            # Stream aggressive BUY trades + bullish depth update -> triggers MOMENTUM_FLOW -> Arbitrator -> MAKER_GTX fill
+            ts = 1700002000000
+            for tid in range(4):
+                engine.process_event({
+                    "e": "aggTrade", "s": "ETHUSDT", "T": ts + tid * 50, "a": tid + 1,
+                    "p": "2000.20", "q": "4.0", "m": False,
+                })
+            dec = engine.process_event({
+                "e": "depthUpdate", "s": "ETHUSDT", "E": ts + 250, "U": 101, "u": 101, "pu": 100,
+                "b": [["2000.00", "25.0"], ["1999.80", "20.0"]],
+                "a": [["2000.20", "2.0"], ["2000.40", "4.0"]],
+            })
 
-        engine.process_candle(
-            timestamp=1700000000000 + 35 * 300000,
-            open_p=2018.0,
-            high=2028.0,
-            low=2016.0,
-            close=2025.0,
-            volume=350.0,
-        )
+            self.assertIsNotNone(dec)
+            self.assertTrue(dec.approved)
+            self.assertEqual(dec.side, "BUY")
+            self.assertTrue(engine.in_trade)
+            self.assertEqual(engine.current_side, "BUY")
+            self.assertEqual(engine.sl_algo_id, "sl-500")
+            self.assertEqual(engine.tp_algo_id, "tp-500")
 
-        self.assertTrue(engine.in_trade)
-        self.assertEqual(engine.current_side, "BUY")
-        self.assertEqual(engine.sl_algo_id, "sl-123")
-        self.assertEqual(engine.tp_algo_id, "tp-456")
-        # SL = 2000 * (1 - 0.009) = 1982.00; TP = 2000 * (1 + 0.014) = 2028.00
-        self.assertAlmostEqual(engine.current_sl, 1982.0, places=2)
-        mock_exchange.create_market_order.assert_called_once()
+            # Advance time past max_hold_sec (30s) removing stale asks first -> triggers HORIZON_EXIT reduce-only close
+            mock_ex.create_market_order.return_value = {"orderId": "exit-500", "avgPrice": "2002.0", "executedQty": "0.75"}
+            engine.process_event({
+                "e": "depthUpdate", "s": "ETHUSDT", "E": ts + 35_000, "U": 102, "u": 102, "pu": 101,
+                "b": [["2001.80", "10.0"]],
+                "a": [["2000.20", "0"], ["2000.40", "0"], ["2000.60", "0"], ["2000.80", "0"], ["2001.00", "0"], ["2002.00", "10.0"]],
+            })
+            self.assertFalse(engine.in_trade)
 
-        counts = db.get_counts()
-        self.assertEqual(counts["candles"], 35)
-        self.assertGreaterEqual(counts["signals"], 1)
-        self.assertEqual(counts["orders"], 3)  # Entry + SL + TP
-        self.assertGreaterEqual(counts["equity_snapshots"], 1)
+            counts = db.get_counts()
+            self.assertGreaterEqual(counts["orderbook_snapshots"], 2)
+            self.assertEqual(counts["agg_trades"], 4)
+            self.assertGreaterEqual(counts["arbitration_decisions"], 1)
+            self.assertEqual(counts["trades"], 1)
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":

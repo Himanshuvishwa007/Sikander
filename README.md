@@ -1,24 +1,23 @@
-# SIKANDER — Institutional Quant + ML Algorithmic Trading System
+# SIKANDER — Event-Driven Order-Book & Microstructure Trading Engine
 
-An institutional-grade algorithmic futures trading system for **Binance USDT-M Perpetual Futures**, built on a **Multi-Dimensional Quant Alpha Architecture** with **Independent Risk Management (`TP = +1.4%`, `SL = -0.9%`, 1.56:1 R:R)** and optional ML Meta-Labeling.
+An institutional, event-driven algorithmic futures trading system for **Binance USDT-M Perpetual Futures**, engineered for seconds-long positions using sequence-validated L2 order books, `100ms / 500ms / 1s` microstructure features, `1m / 5m / 15m` context, **Calibrated LightGBM Meta-Labeling**, **Signal Arbitration**, and **Hybrid Edge-Gated (`GTX` Maker / `MARKET` Taker) Execution**.
 
 ---
 
-## 1. Institutional Architecture Mapping
+## 1. 10-Layer Institutional Architecture
 
-| Institutional System | Responsibility | Sikander Module |
+| Institutional Layer | Responsibility | Sikander Module |
 | :--- | :--- | :--- |
-| **Market Data Platform** | Real-time & historical market data, causal O(1) features | [feed.py](file:///g:/Sikander/src/market_data/feed.py) + [indicators.py](file:///g:/Sikander/src/indicators.py) |
-| **Quant Research Platform** | Strategy development, statistical diagnostics, walk-forward evaluation | [quant_research.py](file:///g:/Sikander/src/research/quant_research.py) + [backtest.py](file:///g:/Sikander/backtest.py) |
-| **Alpha Engine** | Multi-dimensional Quant setups + optional ML Meta-Filter (`Scikit-learn` + `XGBoost`) | [alpha_engine.py](file:///g:/Sikander/src/alpha/alpha_engine.py) + [strategy.py](file:///g:/Sikander/src/strategy.py) + [ml_filter.py](file:///g:/Sikander/src/ml_filter.py) |
-| **Portfolio Management System (PMS)** | Equity tracking, drawdown scaling, position sizing | [portfolio.py](file:///g:/Sikander/src/pms/portfolio.py) |
-| **Risk Management System** | Independent pre-trade veto, circuit breakers, `TP +1.4% / SL -0.9%` brackets | [risk_engine.py](file:///g:/Sikander/src/risk/risk_engine.py) |
-| **Order Management System (OMS)** | Deterministic `clientOrderId`, order state machine, bracket linking | [order_manager.py](file:///g:/Sikander/src/oms/order_manager.py) |
-| **Execution Management System (EMS)** | Binance Futures market & conditional algo order routing | [execution_engine.py](file:///g:/Sikander/src/ems/execution_engine.py) + [exchange.py](file:///g:/Sikander/src/exchange.py) |
-| **Post-Trade System** | Reconciliation, P&L & fee attribution, CSV/JSON/DB reporting | [post_trade.py](file:///g:/Sikander/src/post_trade/post_trade.py) + [recorder.py](file:///g:/Sikander/src/recorder.py) |
-| **Data Storage** | Portable single-file SQLite store (`candles`, `signals`, `orders`, `trades`, `risk_events`, `equity_snapshots`, `reconciliations`) | [database.py](file:///g:/Sikander/src/storage/database.py) |
-
-*(Enterprise observability / CloudWatch monitoring is intentionally deferred for now.)*
+| **1. Exchange Connectivity** | Multiplex WebSocket (`@depth@100ms`, `@aggTrade`, `1m/5m/15m`), REST snapshot & reconciliation | [ws_client.py](file:///g:/Sikander/src/connectivity/ws_client.py) + [exchange.py](file:///g:/Sikander/src/exchange.py) |
+| **2. Market Data Engine** | Event normalization, `U`/`u`/`pu` sequence validation, REST resync, local L2 book | [orderbook.py](file:///g:/Sikander/src/market_data/orderbook.py) + [feed.py](file:///g:/Sikander/src/market_data/feed.py) |
+| **3. Microstructure** | `100ms`, `500ms`, `1s` windows: OBI, OFI, Microprice, Spread, Depth Imbalance, Book Slope, Trade Flow | [features.py](file:///g:/Sikander/src/microstructure/features.py) |
+| **4. Context Engine** | `1m` Momentum, `5m` Regime, `15m` Broader Bias, Realized Volatility, VWAP | [context_engine.py](file:///g:/Sikander/src/context/context_engine.py) + [indicators.py](file:///g:/Sikander/src/indicators.py) |
+| **5. Alpha Engine** | Momentum Flow, Mean Reversion, Statistical Z-Score signals & seconds-long flow-flip exits | [alpha_engine.py](file:///g:/Sikander/src/alpha/alpha_engine.py) |
+| **6. ML Engine** | LightGBM (with `HistGradientBoosting` fallback) + Isotonic/Sigmoid Probability Calibration | [lgbm_engine.py](file:///g:/Sikander/src/ml/lgbm_engine.py) |
+| **7. Signal Arbitration** | Net-of-fee Expected Edge, Confidence gating, BUY/SELL Conflict veto, Maker vs Taker selection | [arbitrator.py](file:///g:/Sikander/src/arbitration/arbitrator.py) |
+| **8. Pre-Trade Risk Engine** | Position/Loss limits, UTC daily reset, `MAX_SPREAD_BPS`, `MIN_BOOK_DEPTH_USDT`, net-edge checks | [risk_engine.py](file:///g:/Sikander/src/risk/risk_engine.py) |
+| **9. Execution & Position** | OMS order state machine, Hybrid `GTX` Post-Only / `MARKET` EMS, SL/TP brackets, PMS & Post-Trade | [order_manager.py](file:///g:/Sikander/src/oms/order_manager.py) + [execution_engine.py](file:///g:/Sikander/src/ems/execution_engine.py) + [portfolio.py](file:///g:/Sikander/src/pms/portfolio.py) + [post_trade.py](file:///g:/Sikander/src/post_trade/post_trade.py) |
+| **10. Monitoring & Research DB** | SQLite L2/tick/decision/model store + live throughput/latency telemetry | [database.py](file:///g:/Sikander/src/storage/database.py) + [metrics.py](file:///g:/Sikander/src/monitoring/metrics.py) |
 
 ---
 
@@ -28,99 +27,95 @@ An institutional-grade algorithmic futures trading system for **Binance USDT-M P
 Sikander/
 ├── config/                         # Multi-Environment Configurations (Dev / Test / Prod)
 │   ├── __init__.py                 # Config factory (get_config)
-│   ├── base_config.py              # Shared Quant, Risk & Connectivity parameters
+│   ├── base_config.py              # Microstructure, Execution, Risk & ML parameters
 │   ├── dev_config.py               # DEV: Paper simulation
 │   ├── test_config.py              # TEST: Binance Futures Testnet
 │   └── prod_config.py              # PROD: Live Binance Futures execution
 ├── environments/                   # Local .env files (gitignored; create on EC2)
-│   ├── .env.dev
-│   ├── .env.test
-│   └── .env.prod
 ├── src/
+│   ├── connectivity/
+│   │   └── ws_client.py            # Multiplex @depth@100ms + @aggTrade + kline WebSocket client
 │   ├── market_data/
-│   │   └── feed.py                 # MarketDataPlatform (REST/WS kline ingestion & preload)
-│   ├── research/
-│   │   └── quant_research.py       # QuantResearchReport & statistical attribution
+│   │   ├── orderbook.py            # Event normalization, U/u/pu sequence validation & LocalOrderBook
+│   │   └── feed.py                 # MarketDataEngine (REST depth snapshot resync & context preload)
+│   ├── microstructure/
+│   │   └── features.py             # 100ms / 500ms / 1s OBI, OFI, Microprice, Spread, Depth, Slope, Trade Flow
+│   ├── context/
+│   │   └── context_engine.py       # 1m Momentum, 5m Regime, 15m Context, Volatility & VWAP
 │   ├── alpha/
-│   │   └── alpha_engine.py         # AlphaEngine (Multi-Dim Quant + optional ML + Regime Exit)
+│   │   └── alpha_engine.py         # Momentum, Mean-Reversion, Statistical signals & seconds exit rules
+│   ├── ml/
+│   │   └── lgbm_engine.py          # Calibrated LightGBM (+ HistGB fallback) Meta-Labeling & Brier/AUC tracking
+│   ├── arbitration/
+│   │   └── arbitrator.py           # SignalArbitrator (Expected Edge, Conflict resolution, Maker GTX vs Taker)
 │   ├── pms/
 │   │   └── portfolio.py            # PortfolioManager (equity sync, UTC daily reset, sizing)
 │   ├── risk/
-│   │   └── risk_engine.py          # IndependentRiskEngine (vetoes, TP 1.4% / SL 0.9%, halts)
+│   │   └── risk_engine.py          # Pre-Trade Risk Engine (Position, Drawdown, Daily Loss & Liquidity vetoes)
 │   ├── oms/
-│   │   └── order_manager.py        # OrderManager (clientOrderId, state machine, brackets)
+│   │   └── order_manager.py        # OrderManager (state machine incl. PARTIALLY_FILLED / EXPIRED / GTX)
 │   ├── ems/
-│   │   └── execution_engine.py     # BinanceExecutionEngine (MARKET & conditional algo routing)
+│   │   └── execution_engine.py     # Hybrid GTX Post-Only / Market Taker EMS & reduce-only exits
 │   ├── post_trade/
-│   │   └── post_trade.py           # PostTradeSystem (reconciliation, PnL & fee attribution)
-│   ├── storage/
-│   │   └── database.py             # TradingDatabase (portable single-file SQLite)
+│   │   └── post_trade.py           # Reconciliation, PnL & fee attribution
 │   ├── monitoring/
-│   │   └── logger.py               # Optional structured logging helper (deferred)
-│   ├── indicators.py               # O(1) causal indicator engine (VWAP, 20-bar BB, RSI, ADX, MFI, Stoch, EMA20/50/200)
-│   ├── strategy.py                 # Adaptive 6-Dimension Multi-Engine Quant Strategy & Regime Exit
-│   ├── ml_filter.py                # Optional Scikit-learn + XGBoost ML Meta-Filter
-│   ├── ml_signal.py                # Legacy directional ML signal module
-│   ├── exchange.py                 # Binance USDT-M Futures REST & AlgoOrder client
-│   ├── engine.py                   # SikanderEngine orchestrating all institutional subsystems
-│   └── recorder.py                 # CSV/JSON post-trade analytics recorder
+│   │   ├── metrics.py              # Live throughput, spread, fill ratio & latency MetricsMonitor
+│   │   └── logger.py
+│   ├── storage/
+│   │   └── database.py             # SQLite store (orderbook_snapshots, agg_trades, arbitration, orders, trades, model_metrics)
+│   ├── exchange.py                 # Binance USDT-M REST (depth snapshot, GTX LIMIT, MARKET, AlgoOrder)
+│   ├── engine.py                   # SikanderEngine wiring all 10 event-driven subsystems
+│   ├── indicators.py               # Causal O(1) multi-resolution indicator engine
+│   └── recorder.py                 # CSV/JSON trade analytics recorder
 ├── models/
-│   ├── meta_model.joblib           # Production Scikit-learn + XGBoost Meta-Model
-│   ├── meta_model_oos_eval.joblib  # Leak-free 70%-train-only OOS evaluation model
-│   └── model_metadata.json         # Walk-forward CV & OOS metrics
+│   └── lgbm_meta_model.joblib      # Trained Calibrated LightGBM bundle
 ├── scripts/
-│   ├── download_historical_candles.py
-│   ├── train_meta_model.py         # Compact 8-feature Meta-Labeling training pipeline
-│   ├── sweep_thresholds.py
-│   └── export_notebook.py
-├── tests/                          # Unit, Integration, Institutional & OOS Backtest Suites
-│   ├── test_unit_indicators.py
+│   ├── record_market_data.py       # Live Binance @depth@100ms + @aggTrade SQLite tick recorder
+│   └── train_lgbm_model.py         # LightGBM + CalibratedClassifierCV training pipeline
+├── tests/
+│   ├── test_unit_orderbook_microstructure.py
+│   ├── test_unit_alpha_lgbm_arbitration.py
 │   ├── test_unit_strategy.py
+│   ├── test_unit_indicators.py
 │   ├── test_unit_ml_filter.py
 │   ├── test_unit_ml_signal.py
 │   ├── test_integration_engine.py
 │   ├── test_institutional_architecture.py
 │   └── test_backtest_audit.py
-├── data/                           # Historical candle datasets & local SQLite DBs (*.db gitignored)
+├── data/                           # SQLite DBs & recorded tick archives
 ├── bot.py                          # Production CLI entrypoint
-├── backtest.py                     # Fee-aware live-parity backtest auditor
+├── backtest.py                     # Event-driven L2 & Trade replay auditor
 └── requirements.txt
 ```
 
 ---
 
-## 3. Adaptive Multi-Engine Quant Alpha, Regime-Shift Exit & Risk Parameters
+## 3. Data Resolutions & Order-Book Features
 
-- **Adaptive 6-Dimension Multi-Engine Quant Selector (`AdaptiveMultiRegimeStrategy`, zero 2h/8h lag)**:
-  - **Engine 1 — High-Volatility Bollinger Engine (`BollingerVolEngine` / `BB_VOL_ENGINE`)**: Activates in expanding volatility (`atr_ratio >= 1.15` or `bb_width_rank >= 0.65`), trading `20-bar` Bollinger extensions (`|bb_zscore| > 1.8`, `volume_ratio > 1.18`, `rsi < 38.5 / > 61.5`) with `ret_288_atr` and macro EMA slope crash-protection.
-  - **Engine 2 — Fast `5m` RSI Exhaustion Engine (`RSIExhaustionEngine` / `RSI_EXHAUST_ENGINE`)**: Captures consecutive `5m` exhaustion candles (`rsi < 34 / > 66`, `consec_bars <= -3 / >= 3`, wick rejection `> 0.17`) guarded by macro EMA slope (`ema_slow_slope_atr > -0.15 / < 0.15`).
-  - **Engine 3 — Fast EMA Adaptive Engine (`EMAAdaptiveEngine`)**:
-    - **`EMA_STRETCH_ENGINE`**: Fades fast `EMA(20)` vs `EMA(50)` overextensions (`|ema20_50_atr| > 1.45`, `|ema_fast_dist_atr| > 0.95`, reversal candle body, RSI).
-    - **`EMA_TREND_ENGINE` (Causally Shadow-Gated)**: Pullback continuation inside strong directional trends (`adx >= 30`, `|ret_48_atr| > 1.5`, `EMA20/50` alignment), enabled automatically only when its rolling 12-trade causal shadow tracker shows positive expectancy (`>= +0.15%` over `>= 8` outcomes).
-  - **Engine 4 — Money Flow Index Volume Climax (`MFIClimaxEngine` / `MFI_CLIMAX_ENGINE`, Shadow-Gated)**: Volume-weighted `MFI(14)` exhaustion (`mfi < 25 / > 75`, `volume_ratio > 1.25`, `consec_bars >= 2`) gated by rolling shadow expectancy (`>= 0.0%` over `>= 5` outcomes).
-  - **Engine 5 — Stochastic `(14, 3)` Momentum Cross (`StochasticMomentumEngine` / `STOCH_REV_ENGINE`, Shadow-Gated)**: Fast `%K/%D` oversold/overbought reversal cross (`stoch_k < 20 / > 80`) gated by rolling shadow expectancy (`>= 0.0%` over `>= 5` outcomes).
-  - **Engine 6 — `8h` Liquidity Climax (`VOL_EXH_ENGINE`, Shadow-Gated)**: Fades extreme `pos_8h` volume spikes (`volume_ratio > 1.45`, `range_atr > 1.10`) gated by rolling shadow expectancy (`>= 0.0%` over `>= 5` outcomes).
-  - **Behavior-Change & Horizon Exits**: Automatically closes underwater directional trend trades after `16+` bars on macro slope + DI flip (`REGIME_SHIFT_EXIT`), and exits stagnant positions after `48` bars (`4h` `HORIZON_EXIT`) in both live execution and backtesting.
-- **ML Meta-Filter (`MLMetaFilter`, Optional)**:
-  - Toggleable via `USE_ML_FILTER=true|false` (`false` by default; retrained on Adaptive Multi-Engine setups so both Quant-Only and Quant+ML work cleanly).
-- **Independent Risk Management (`IndependentRiskEngine`)**:
-  - Hard Take Profit: **`+1.4%`** | Hard Stop Loss: **`-0.9%`** (`1.56:1 R:R`)
-  - Trailing Stop: Disabled by default (`ENABLE_TRAILING_STOP=false`) so `+1.4%` TP winners are not choked prematurely (optional 2-stage break-even/profit-lock available via config).
-  - Post-Loss Cooldown: **`1` candle (`5m`)** after exits (`48`-bar max hold) to maximize responsive trade frequency.
-  - Hard Pre-Trade Vetoes: Max Drawdown Halt (`15%`, sticky), Daily Loss Halt (`12%`, auto-resets at UTC midnight), Leverage Cap (`10x`), Min/Max Notional checks.
+| Data / Horizon | Purpose | Key Features |
+| :--- | :--- | :--- |
+| **Order Book (`@depth@100ms`)** | Immediate liquidity & imbalance | `obi_l1`, `obi_l5`, `depth_imbalance`, `bid_slope`, `ask_slope`, `book_slope_imbalance`, `microprice`, `microprice_tilt_bps`, `spread_bps` |
+| **Trades (`@aggTrade`)** | Aggressive buying/selling pressure | `trade_imbalance_*`, `aggressive_flow_*_usdt`, `trade_intensity_1s` |
+| **`100ms` / `500ms` / `1s`** | Sub-second impulse & stabilization | `ofi_100ms`, `ofi_500ms`, `ofi_1s`, `ofi_zscore_1s`, `obi_zscore_1s`, `ret_*_bps`, `micro_vol_1s_bps` |
+| **`1m` / `5m` / `15m` Context** | Momentum, regime & broader bias | `momentum_1m_bps`, `rsi_1m`, `adx_5m`, `atr_5m_bps`, `regime_5m`, `trend_15m_bias`, `vwap_zscore_15m` |
 
 ---
 
 ## 4. Commands
 
-### Train Quant + ML Meta-Model (Scikit-learn + XGBoost)
+### Record Live L2 Order Book & Trade Ticks into SQLite
 ```bash
-python scripts/train_meta_model.py
+python scripts/record_market_data.py --symbol ETHUSDT --db data/sikander_ticks.db
 ```
 
-### Run Unseen 30% Out-of-Sample Backtest Audit (with 0.08% Binance Fees)
+### Train Calibrated LightGBM Meta-Model
 ```bash
-python backtest.py --oos --fee 0.0008
+python scripts/train_lgbm_model.py --db data/sikander_ticks.db
+```
+
+### Run Event-Driven Microstructure Replay Backtest
+```bash
+python backtest.py --db data/sikander_ticks.db
 ```
 
 ### Run Automated Test Suite

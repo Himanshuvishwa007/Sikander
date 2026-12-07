@@ -104,7 +104,10 @@ class LightGBMMetaEngine:
                 self.is_loaded = self.model is not None
                 log.info(f"[ML] Loaded calibrated model ({self.backend_name}, {self.calibration_method}) from {self.model_path}")
             except Exception as e:
-                log.warning(f"[ML] Failed loading model at {self.model_path}: {e}")
+                hint = ""
+                if "libgomp" in str(e):
+                    hint = " (Ubuntu/Debian fix: sudo apt-get update && sudo apt-get install -y libgomp1 — using heuristic passthrough meanwhile)"
+                log.warning(f"[ML] Failed loading model at {self.model_path}: {e}{hint}")
                 self.is_loaded = False
         else:
             log.info(f"[ML] No trained LGBM bundle at {self.model_path} — running in heuristic calibration passthrough")

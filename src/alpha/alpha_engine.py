@@ -63,24 +63,28 @@ class AlphaEngine:
         tp_bps = float(getattr(self.config, "tp_bps", 18.0))
 
         # ------------------------------------------------------------------
-        # 1. Momentum Flow Alpha (100ms/500ms OFI + Trade Flow + Microprice + 1m Momentum)
+        # 1. Momentum Flow Alpha (100ms/500ms OFI + Trade Flow + Spread-Normalized Microprice Tilt)
+        # Note: On tight 1-tick Binance ETHUSDT books ($0.01 / ~0.07bps), max |tilt| = 0.5 * spread_bps (~0.035bps),
+        # while tilt / (0.5 * spread_bps) == obi_l1. Checking obi_l1 + tilt sign works across all tick sizes.
         # ------------------------------------------------------------------
         mom_buy = (
             micro.ofi_500ms > 0.0
             and micro.ofi_100ms >= 0.0
-            and micro.trade_imbalance_500ms > 0.30
-            and micro.microprice_tilt_bps > 0.15
-            and (ctx.momentum_1m_bps >= -2.0 or ctx.trend_15m_bias >= 0.0)
+            and micro.trade_imbalance_500ms > 0.22
+            and micro.obi_l1 > 0.20
+            and micro.microprice_tilt_bps > 0.0
+            and (ctx.momentum_1m_bps >= -3.0 or ctx.trend_15m_bias >= 0.0)
         )
         mom_sell = (
             micro.ofi_500ms < 0.0
             and micro.ofi_100ms <= 0.0
-            and micro.trade_imbalance_500ms < -0.30
-            and micro.microprice_tilt_bps < -0.15
-            and (ctx.momentum_1m_bps <= 2.0 or ctx.trend_15m_bias <= 0.0)
+            and micro.trade_imbalance_500ms < -0.22
+            and micro.obi_l1 < -0.20
+            and micro.microprice_tilt_bps < 0.0
+            and (ctx.momentum_1m_bps <= 3.0 or ctx.trend_15m_bias <= 0.0)
         )
         if mom_buy:
-            score = min(3.0, abs(micro.trade_imbalance_500ms) * 1.4 + micro.microprice_tilt_bps * 0.5 + max(0.0, micro.obi_l5))
+            score = min(3.0, abs(micro.trade_imbalance_500ms) * 1.4 + micro.obi_l1 * 0.6 + max(0.0, micro.obi_l5))
             edge = min(tp_bps, 6.0 + score * 4.5 * vol_scale)
             candidates.append(
                 CandidateSignal(
@@ -89,11 +93,11 @@ class AlphaEngine:
                     raw_score=score,
                     expected_edge_bps=edge,
                     horizon_sec=float(getattr(self.config, "max_hold_sec", 30.0)),
-                    reason=f"OFI500={micro.ofi_500ms:.2f} TFlow500={micro.trade_imbalance_500ms:.2f} Tilt={micro.microprice_tilt_bps:+.2f}bps",
+                    reason=f"OFI500={micro.ofi_500ms:.2f} TFlow500={micro.trade_imbalance_500ms:.2f} OBI1={micro.obi_l1:+.2f}",
                 )
             )
         elif mom_sell:
-            score = min(3.0, abs(micro.trade_imbalance_500ms) * 1.4 + abs(micro.microprice_tilt_bps) * 0.5 + max(0.0, -micro.obi_l5))
+            score = min(3.0, abs(micro.trade_imbalance_500ms) * 1.4 + (-micro.obi_l1) * 0.6 + max(0.0, -micro.obi_l5))
             edge = min(tp_bps, 6.0 + score * 4.5 * vol_scale)
             candidates.append(
                 CandidateSignal(
@@ -102,26 +106,29 @@ class AlphaEngine:
                     raw_score=score,
                     expected_edge_bps=edge,
                     horizon_sec=float(getattr(self.config, "max_hold_sec", 30.0)),
-                    reason=f"OFI500={micro.ofi_500ms:.2f} TFlow500={micro.trade_imbalance_500ms:.2f} Tilt={micro.microprice_tilt_bps:+.2f}bps",
+                    reason=f"OFI500={micro.ofi_500ms:.2f} TFlow500={micro.trade_imbalance_500ms:.2f} OBI1={micro.obi_l1:+.2f}",
                 )
             )
 
         # ------------------------------------------------------------------
         # 2. Short-Term Mean Reversion (L2 Absorption + Stretched 1s/15m Deviation)
         # ------------------------------------------------------------------
-        is_non_extreme_trend = ctx.regime_5m in (MarketRegimeState.RANGING, MarketRegimeState.NEUTRAL) or abs(ctx.vwap_zscore_15m) > 1.2
+        is_non_extreme_trend = (
+            ctx.regime_5m in (MarketRegimeState.RANGING, MarketRegimeState.NEUTRAL, MarketRegimeState.HIGH_VOLATILITY)
+            or abs(ctx.vwap_zscore_15m) > 1.2
+        )
         if is_non_extreme_trend:
             mr_buy = (
-                (micro.ret_1s_bps < -2.5 or ctx.vwap_zscore_15m < -1.5)
-                and micro.obi_l5 > 0.25
-                and micro.depth_imbalance > 0.20
-                and micro.trade_imbalance_100ms > -0.20
+                (micro.ret_1s_bps < -1.5 or ctx.vwap_zscore_15m < -1.2)
+                and micro.obi_l5 > 0.22
+                and micro.depth_imbalance > 0.18
+                and micro.trade_imbalance_100ms > -0.25
             )
             mr_sell = (
-                (micro.ret_1s_bps > 2.5 or ctx.vwap_zscore_15m > 1.5)
-                and micro.obi_l5 < -0.25
-                and micro.depth_imbalance < -0.20
-                and micro.trade_imbalance_100ms < 0.20
+                (micro.ret_1s_bps > 1.5 or ctx.vwap_zscore_15m > 1.2)
+                and micro.obi_l5 < -0.22
+                and micro.depth_imbalance < -0.18
+                and micro.trade_imbalance_100ms < 0.25
             )
             if mr_buy:
                 score = min(3.0, micro.obi_l5 * 1.5 + micro.depth_imbalance * 1.2 + abs(min(0.0, micro.ret_1s_bps)) * 0.15)
@@ -154,16 +161,16 @@ class AlphaEngine:
         # 3. Statistical Z-Score Signal (Multi-scale OFI/OBI Z-score + Book Slope)
         # ------------------------------------------------------------------
         stat_buy = (
-            micro.ofi_zscore_1s > 1.6
-            and micro.obi_zscore_1s > 1.0
-            and micro.book_slope_imbalance > 0.10
-            and micro.trade_intensity_1s >= 2.0
+            micro.ofi_zscore_1s > 1.3
+            and micro.obi_zscore_1s > 0.8
+            and micro.book_slope_imbalance > 0.05
+            and micro.trade_intensity_1s >= 1.0
         )
         stat_sell = (
-            micro.ofi_zscore_1s < -1.6
-            and micro.obi_zscore_1s < -1.0
-            and micro.book_slope_imbalance < -0.10
-            and micro.trade_intensity_1s >= 2.0
+            micro.ofi_zscore_1s < -1.3
+            and micro.obi_zscore_1s < -0.8
+            and micro.book_slope_imbalance < -0.05
+            and micro.trade_intensity_1s >= 1.0
         )
         if stat_buy:
             score = min(3.0, (micro.ofi_zscore_1s + micro.obi_zscore_1s) * 0.5 + micro.book_slope_imbalance)

@@ -113,6 +113,8 @@ class SikanderEngine:
         self.cooldown_until_ms: int = 0
         self.cooldown: int = 0
         self._last_halt_log_ts: float = 0.0
+        self._last_heartbeat_ts: float = time.time()
+        self._last_reject_reason: str = "NONE"
 
         self._trade_lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -267,6 +269,8 @@ class SikanderEngine:
         if decision.approved and decision.side:
             self.metrics.inc("arb_approved")
             self.execute_decision(decision=decision, micro=micro)
+        elif decision.reason:
+            self._last_reject_reason = decision.reason
 
         self.metrics.set_gauge("last_eval_latency_ms", (time.perf_counter() - t0) * 1000.0)
         return decision
@@ -503,6 +507,32 @@ class SikanderEngine:
                             self.post_trade.record_startup_sync(amt)
             except Exception as e:
                 log.warning(f"[{self.symbol}] Monitor check error: {e}")
+
+            now_s = time.time()
+            # Active WebSocket stall watchdog (forces clean reconnect if no frames arrive within watchdog_timeout_sec)
+            watchdog_sec = max(30.0, float(getattr(self.config, "watchdog_timeout_sec", 30)))
+            if self.ws_client is not None and (now_s - self.ws_client.last_message_ts) > watchdog_sec:
+                idle_s = now_s - self.ws_client.last_message_ts
+                log.warning(f"[{self.symbol}] WS stream silent for {idle_s:.1f}s (> {watchdog_sec:.0f}s) — forcing reconnect")
+                self.ws_client.last_message_ts = now_s
+                try:
+                    if self.ws_client._ws is not None:
+                        self.ws_client._ws.close()
+                except Exception:
+                    pass
+
+            # Periodic 60s telemetry heartbeat so operator can confirm live tick flow & candidate counts
+            if now_s - self._last_heartbeat_ts >= 60.0:
+                self._last_heartbeat_ts = now_s
+                snap = self.metrics.snapshot()
+                ws_age = (now_s - self.ws_client.last_message_ts) if self.ws_client is not None else 0.0
+                log.info(
+                    f"[{self.symbol}] [HEARTBEAT] BookUpdates={snap['book_updates']} | Trades={snap['trade_events']} | "
+                    f"Candidates={snap['candidates_generated']} | ArbOK={snap['arb_approved']} | Vetoes={snap['risk_vetoes']} | "
+                    f"Closed={snap['trades_closed']} | Spread={snap['last_spread_bps']:.3f}bps | "
+                    f"BookSynced={self.market_data.book.synced} | WsIdle={ws_age:.1f}s | LastReject={self._last_reject_reason}"
+                )
+
             self.stop_event.wait(float(getattr(self.config, "position_poll_interval", 1.0)))
 
     def run_rest_polling(self, fallback_duration_sec: int = 999999999) -> None:
@@ -524,6 +554,11 @@ class SikanderEngine:
     def run(self) -> None:
         log.info(f"[{self.symbol}] Initializing leverage={self.config.leverage}x (Event-Driven Microstructure)...")
         trading_mode = str(getattr(self.config, "trading_mode", "paper")).lower()
+        if str(getattr(self.config, "app_env", "")).lower() == "prod" and trading_mode == "paper":
+            log.warning(
+                f"[{self.symbol}] Running --env prod with TRADING_MODE=paper! "
+                "Pass '--mode live' or set TRADING_MODE=live in environments/.env.prod(.local) for live Binance orders."
+            )
         if trading_mode in ("live", "testnet"):
             self.exchange.set_leverage(symbol=self.symbol, leverage=self.config.leverage)
             self._sync_equity_and_free_margin()

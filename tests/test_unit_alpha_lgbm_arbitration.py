@@ -133,6 +133,25 @@ class TestAlphaLgbmArbitration(unittest.TestCase):
         self.assertIsNotNone(reason_h)
         self.assertIn("HORIZON_EXIT", reason_h)
 
+    def test_tight_one_tick_ethusdt_spread_generates_momentum_candidate(self):
+        # On real Binance ETHUSDT ($0.01 spread at ~$1443), max |microprice_tilt_bps| is ~0.0346 bps (< 0.15).
+        # Verify MOMENTUM_FLOW still fires cleanly on strong 1-tick L1/trade imbalance.
+        micro = _make_micro(
+            mid_price=1442.985,
+            microprice=1442.9895,
+            microprice_tilt_bps=0.031,
+            spread_bps=0.069,
+            obi_l1=0.90,
+            obi_l5=0.55,
+            trade_imbalance_500ms=0.60,
+            ofi_zscore_1s=0.4,
+            obi_zscore_1s=0.3,
+        )
+        ctx = _make_ctx(atr_5m_bps=45.3, regime_5m=MarketRegimeState.HIGH_VOLATILITY)
+        cands = self.alpha.generate_candidates(micro, ctx)
+        sources = {c.source for c in cands}
+        self.assertIn("MOMENTUM_FLOW", sources)
+
 
 if __name__ == "__main__":
     unittest.main()

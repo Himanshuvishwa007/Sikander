@@ -207,17 +207,20 @@ class AlphaEngine:
         micro: MicrostructureFeatures,
         held_sec: float,
         entry_price: float,
+        peak_unr_bps: float = 0.0,
     ) -> Optional[str]:
         """
         Seconds-long exit discipline:
-          1. Exit on max holding duration (`max_hold_sec`).
-          2. Exit early if OFI + OBI + Trade Flow sharply reverse against an underwater trade.
+          1. Software Take-Profit & Stop-Loss backup (does not depend solely on exchange algo triggers).
+          2. Trailing Profit-Lock once trade reaches >= 50% of TP target.
+          3. Exit on max holding duration (`max_hold_sec`).
+          4. Exit early if OFI + OBI + Trade Flow sharply reverse against an underwater trade.
         """
         max_hold = float(getattr(self.config, "max_hold_sec", 30.0))
         if max_hold > 0 and held_sec >= max_hold:
             return f"HORIZON_EXIT ({held_sec:.1f}s >= {max_hold:.1f}s)"
 
-        if entry_price <= 0 or held_sec < 2.0:
+        if entry_price <= 0:
             return None
 
         unr_bps = (
@@ -225,6 +228,21 @@ class AlphaEngine:
             if side == "BUY"
             else ((entry_price - micro.mid_price) / entry_price) * 10000.0
         )
+
+        tp_bps = float(getattr(self.config, "tp_bps", 18.0))
+        sl_bps = float(getattr(self.config, "sl_bps", 12.0))
+        if tp_bps > 0 and unr_bps >= tp_bps:
+            return f"TAKE_PROFIT_HIT (+{unr_bps:.1f}bps >= +{tp_bps:.1f}bps)"
+        if sl_bps > 0 and unr_bps <= -sl_bps:
+            return f"STOP_LOSS_HIT ({unr_bps:.1f}bps <= -{sl_bps:.1f}bps)"
+
+        if held_sec < 2.0:
+            return None
+
+        trail_arm = max(8.0, tp_bps * 0.5)
+        if peak_unr_bps >= trail_arm and unr_bps <= peak_unr_bps * 0.55:
+            return f"TRAILING_PROFIT_LOCK (Now={unr_bps:+.1f}bps, Peak={peak_unr_bps:+.1f}bps)"
+
         if unr_bps > -3.0:
             return None
 

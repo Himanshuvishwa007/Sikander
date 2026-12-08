@@ -307,14 +307,15 @@ class BinanceExchange:
         Places a conditional algo order (e.g., STOP_MARKET, TAKE_PROFIT_MARKET).
         Returns the algoId as a string.
         """
+        rounded_trigger = self.round_price(symbol, trigger_price) if hasattr(self, "filters_cache") and symbol in self.filters_cache else trigger_price
         params = {
             "symbol": symbol,
             "side": side,
             "type": order_type,
             "algoType": "CONDITIONAL",
             "quantity": str(qty),
-            "triggerPrice": str(trigger_price),
-            "workingType": "MARK_PRICE",
+            "triggerPrice": str(rounded_trigger),
+            "workingType": "CONTRACT_PRICE",
             "reduceOnly": "true",
             "timeInForce": "GTC",
         }

@@ -48,6 +48,9 @@ class ProdConfig(BaseConfig):
         cfg.min_atr_pct = float(os.getenv("MIN_ATR_PCT", "0.0008"))
 
         cfg.db_path = os.getenv("DB_PATH", "data/sikander_prod.db")
+        cfg.record_ticks = os.getenv("RECORD_TICKS", "true").lower() in ("true", "1", "yes")
+        cfg.book_persist_interval_ms = int(os.getenv("BOOK_PERSIST_INTERVAL_MS", str(cfg.book_persist_interval_ms)))
+        cfg.db_retention_hours = float(os.getenv("DB_RETENTION_HOURS", str(cfg.db_retention_hours)))
         cfg.base_url = os.getenv("BASE_URL", "https://fapi.binance.com")
         cfg.ws_base_url = os.getenv("WS_BASE_URL", "wss://fstream.binance.com")
         cfg.data_feed = os.getenv("FEED_MODE", os.getenv("DATA_FEED", "ws")).lower()

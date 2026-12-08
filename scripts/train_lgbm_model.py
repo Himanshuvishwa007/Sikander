@@ -90,11 +90,10 @@ def generate_synthetic_tick_stream(symbol: str = "ETHUSDT", n_steps: int = 3500,
     return events
 
 
-def load_sqlite_event_stream(db_path: str, symbol: str) -> List[Tuple[str, Any]]:
+def load_sqlite_event_stream(db_path: str, symbol: str, max_snapshots: int = 120000) -> List[Tuple[str, Any]]:
     db = TradingDatabase(db_path=db_path)
     try:
-        books = db.load_orderbook_snapshots(symbol)
-        trades = db.load_agg_trades(symbol)
+        books, trades = db.load_aligned_tick_window(symbol, max_snapshots=max_snapshots, max_trades=max_snapshots * 4)
     finally:
         db.close()
 
@@ -228,6 +227,10 @@ def main():
     parser.add_argument("--symbol", type=str, default="ETHUSDT")
     parser.add_argument("--out", type=str, default="models/lgbm_meta_model.joblib")
     parser.add_argument("--calibration", type=str, default="sigmoid", choices=["sigmoid", "isotonic"])
+    parser.add_argument("--max-snapshots", type=int, default=120000,
+                        help="Latest L2 snapshots window to load for training (bounds RAM on EC2)")
+    parser.add_argument("--prune-hours", type=float, default=0.0,
+                        help="Optional: after training, prune tick rows older than N hours and VACUUM DB")
     parser.add_argument("--synthetic-bootstrap", action="store_true",
                         help="Generate synthetic L2/trade replay if recorded DB is empty/missing")
     args = parser.parse_args()
@@ -236,7 +239,7 @@ def main():
     events: List[Tuple[str, Any]] = []
     source_tag = "recorded_sqlite"
     if os.path.exists(args.db):
-        events = load_sqlite_event_stream(args.db, args.symbol.upper())
+        events = load_sqlite_event_stream(args.db, args.symbol.upper(), max_snapshots=args.max_snapshots)
 
     if len(events) < 200:
         if not args.synthetic_bootstrap:
@@ -289,6 +292,14 @@ def main():
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
     log.info(f"Saved calibrated model -> {args.out} and metadata -> {meta_path}")
+
+    if args.prune_hours > 0 and os.path.exists(args.db):
+        db = TradingDatabase(db_path=args.db)
+        try:
+            removed = db.prune_old_ticks(max_age_hours=args.prune_hours, vacuum=True)
+            log.info(f"Pruned ticks older than {args.prune_hours}h & vacuumed {args.db}: {removed}")
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":

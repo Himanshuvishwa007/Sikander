@@ -114,7 +114,9 @@ class SikanderEngine:
         self.cooldown: int = 0
         self._last_halt_log_ts: float = 0.0
         self._last_heartbeat_ts: float = time.time()
+        self._last_prune_ts: float = time.time()
         self._last_reject_reason: str = "NONE"
+        self._peak_unr_bps: float = 0.0
 
         self._trade_lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -176,14 +178,22 @@ class SikanderEngine:
         if self.pms.check_daily_reset():
             self.risk_engine.reset_daily_halt()
 
-        # 1. Seconds-long Active Position Exit Check (Horizon + Microstructure Flow Flip)
+        # 1. Seconds-long Active Position Exit Check (Software TP/SL, Trailing Lock, Horizon & Flow Flip)
         if self.in_trade and self.current_side and self.entry_price:
             held_sec = max(0.0, (micro.timestamp_ms - (self.entry_ts_ms or micro.timestamp_ms)) / 1000.0)
+            unr_bps = (
+                ((micro.mid_price - self.entry_price) / self.entry_price) * 10000.0
+                if self.current_side == "BUY"
+                else ((self.entry_price - micro.mid_price) / self.entry_price) * 10000.0
+            )
+            if unr_bps > self._peak_unr_bps:
+                self._peak_unr_bps = unr_bps
             exit_reason = self.alpha_engine.check_microstructure_exit(
                 side=self.current_side,
                 micro=micro,
                 held_sec=held_sec,
                 entry_price=self.entry_price,
+                peak_unr_bps=self._peak_unr_bps,
             )
             if exit_reason:
                 self.close_active_position(exit_price=micro.mid_price, reason=exit_reason)
@@ -382,28 +392,9 @@ class SikanderEngine:
                     entry_price=filled_price,
                     tick_size=self.tick,
                 )
-                close_side = "SELL" if decision.side == "BUY" else "BUY"
-                sl_order = self.ems.submit_conditional_bracket(
-                    symbol=self.symbol,
-                    side=close_side,
-                    order_type="STOP_MARKET",
-                    trigger_price=targets.stop_loss,
-                    qty=filled_qty,
-                    parent_order_id=order.client_order_id,
-                )
-                tp_order = self.ems.submit_conditional_bracket(
-                    symbol=self.symbol,
-                    side=close_side,
-                    order_type="TAKE_PROFIT_MARKET",
-                    trigger_price=targets.take_profit,
-                    qty=filled_qty,
-                    parent_order_id=order.client_order_id,
-                )
 
-                self.sl_algo_id = sl_order.exchange_order_id
-                self.tp_algo_id = tp_order.exchange_order_id
-                self.oms.register_bracket(order.client_order_id, sl_order.client_order_id, tp_order.client_order_id)
-
+                # Persist active position state BEFORE placing brackets so software TP/SL/Horizon exits
+                # remain armed even if an exchange conditional bracket order fails or lags.
                 self.in_trade = True
                 self.entry_price = filled_price
                 self.entry_ts_ms = micro.timestamp_ms
@@ -412,6 +403,42 @@ class SikanderEngine:
                 self.current_side = decision.side
                 self.current_setup = decision.source
                 self.current_prob = decision.confidence
+                self._peak_unr_bps = 0.0
+
+                close_side = "SELL" if decision.side == "BUY" else "BUY"
+                sl_order = None
+                tp_order = None
+                try:
+                    sl_order = self.ems.submit_conditional_bracket(
+                        symbol=self.symbol,
+                        side=close_side,
+                        order_type="STOP_MARKET",
+                        trigger_price=targets.stop_loss,
+                        qty=filled_qty,
+                        parent_order_id=order.client_order_id,
+                    )
+                    self.sl_algo_id = sl_order.exchange_order_id
+                except Exception as be:
+                    log.warning(f"[{self.symbol}] SL bracket skipped ({be}) — software SL/Horizon exit active")
+
+                try:
+                    tp_order = self.ems.submit_conditional_bracket(
+                        symbol=self.symbol,
+                        side=close_side,
+                        order_type="TAKE_PROFIT_MARKET",
+                        trigger_price=targets.take_profit,
+                        qty=filled_qty,
+                        parent_order_id=order.client_order_id,
+                    )
+                    self.tp_algo_id = tp_order.exchange_order_id
+                except Exception as be:
+                    log.warning(f"[{self.symbol}] TP bracket skipped ({be}) — software TP/Trailing exit active")
+
+                self.oms.register_bracket(
+                    order.client_order_id,
+                    sl_order.client_order_id if sl_order else None,
+                    tp_order.client_order_id if tp_order else None,
+                )
 
                 log.info(
                     f"[{self.symbol}] OPEN {decision.side} ({decision.execution_mode}) @ {filled_price:.2f} | "
@@ -421,8 +448,18 @@ class SikanderEngine:
                 log.error(f"[{self.symbol}] Execution error: {e}")
                 # Enforce 10s backoff after order rejection (e.g. -2019) to avoid API spam
                 self.cooldown_until_ms = micro.timestamp_ms + 10_000
-                if entry_filled:
+                if entry_filled and not self.in_trade:
                     self.cancel_all_algo_orders()
+
+    def _clear_trade_state(self) -> None:
+        self.in_trade = False
+        self.entry_price = None
+        self.entry_ts_ms = None
+        self.current_sl = None
+        self.current_qty = None
+        self.current_side = None
+        self.current_setup = "NONE"
+        self._peak_unr_bps = 0.0
 
     def close_active_position(self, exit_price: float, reason: str) -> None:
         with self._trade_lock:
@@ -453,16 +490,13 @@ class SikanderEngine:
                 )
                 now_ms = self.market_data.book.last_event_ts_ms or int(time.time() * 1000)
                 self.cooldown_until_ms = now_ms + int(cool_sec * 1000)
-
-                self.in_trade = False
-                self.entry_price = None
-                self.entry_ts_ms = None
-                self.current_sl = None
-                self.current_qty = None
-                self.current_side = None
-                self.current_setup = "NONE"
+                self._clear_trade_state()
             except Exception as e:
                 log.error(f"[{self.symbol}] Close failed: {e}")
+                # If position was already closed on exchange (e.g. -2022 ReduceOnly), clear local lock cleanly
+                if self.exchange.get_position(self.symbol) == 0.0:
+                    self.cancel_all_algo_orders()
+                    self._clear_trade_state()
 
     def cancel_all_algo_orders(self) -> None:
         orders_to_cancel = [self.sl_algo_id, self.tp_algo_id]
@@ -496,15 +530,22 @@ class SikanderEngine:
                                 self.ml_engine.record_outcome(self.current_prob, summary.net_pnl > 0)
                                 self.metrics.inc("trades_closed")
                                 self.metrics.inc("realized_net_pnl_usdt", summary.net_pnl)
-                            self.in_trade = False
-                            self.entry_price = None
-                            self.entry_ts_ms = None
-                            self.current_sl = None
-                            self.current_qty = None
-                            self.current_side = None
+                            self._clear_trade_state()
                         elif not self.in_trade and amt != 0.0:
+                            rec_side = "BUY" if amt > 0 else "SELL"
+                            rec_entry = self.exchange.get_position_entry(self.symbol) or self.exchange.get_price(self.symbol)
+                            if (rec_entry is None or rec_entry <= 0) and self.microstructure.latest_features is not None:
+                                rec_entry = self.microstructure.latest_features.mid_price
                             self.in_trade = True
+                            self.current_side = rec_side
+                            self.current_qty = abs(float(amt))
+                            self.entry_price = float(rec_entry) if rec_entry and rec_entry > 0 else None
+                            self.entry_ts_ms = self.market_data.book.last_event_ts_ms or int(time.time() * 1000)
+                            self._peak_unr_bps = 0.0
                             self.post_trade.record_startup_sync(amt)
+                            log.info(
+                                f"[{self.symbol}] [SYNC] Recovered active position: {rec_side} {abs(amt)} @ {self.entry_price}"
+                            )
             except Exception as e:
                 log.warning(f"[{self.symbol}] Monitor check error: {e}")
 
@@ -532,6 +573,15 @@ class SikanderEngine:
                     f"Closed={snap['trades_closed']} | Spread={snap['last_spread_bps']:.3f}bps | "
                     f"BookSynced={self.market_data.book.synced} | WsIdle={ws_age:.1f}s | LastReject={self._last_reject_reason}"
                 )
+
+            # Hourly rolling SQLite tick retention cleanup to keep EC2 disk usage bounded
+            retention_hr = float(getattr(self.config, "db_retention_hours", 24.0))
+            if self.db is not None and retention_hr > 0 and (now_s - self._last_prune_ts) >= 3600.0:
+                self._last_prune_ts = now_s
+                try:
+                    self.db.prune_old_ticks(max_age_hours=retention_hr, vacuum=False)
+                except Exception as pe:
+                    log.warning(f"[{self.symbol}] DB retention prune warning: {pe}")
 
             self.stop_event.wait(float(getattr(self.config, "position_poll_interval", 1.0)))
 

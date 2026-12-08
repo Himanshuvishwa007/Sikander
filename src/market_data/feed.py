@@ -45,6 +45,7 @@ class MarketDataEngine:
         self.resync_count: int = 0
         self.last_trade: Optional[TradeEvent] = None
         self.last_candle_ts: int = 0
+        self._last_book_persist_ms: int = 0
 
     def sync_order_book_snapshot(self) -> Optional[BookSnapshotEvent]:
         """Fetches authoritative REST L2 snapshot and applies sequence-bridged diff catch-up."""
@@ -149,9 +150,13 @@ class MarketDataEngine:
     def _persist_book(self, ts_ms: int) -> None:
         if self.db is None or not self.book.synced:
             return
+        min_iv_ms = int(getattr(self.config, "book_persist_interval_ms", 1000))
+        if min_iv_ms > 0 and self._last_book_persist_ms > 0 and (ts_ms - self._last_book_persist_ms) < min_iv_ms:
+            return
         bb, ba = self.book.best_bid, self.book.best_ask
         if bb is None or ba is None:
             return
+        self._last_book_persist_ms = ts_ms
         k = int(getattr(self.config, "depth_levels", 10))
         bids, asks = self.book.top_levels(k)
         self.db.record_orderbook_snapshot(

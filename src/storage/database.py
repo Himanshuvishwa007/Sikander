@@ -382,6 +382,58 @@ class TradingDatabase:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def load_aligned_tick_window(
+        self, symbol: str, max_snapshots: int = 120000, max_trades: int = 400000
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """
+        Loads the latest `max_snapshots` order-book snapshots and all agg_trades inside that exact
+        [min_ts, max_ts] window so huge DBs train on aligned data without exhausting small-RAM hosts.
+        """
+        sym = symbol.upper()
+        with self._lock:
+            snaps = self._conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT * FROM orderbook_snapshots WHERE symbol=? ORDER BY timestamp_ms DESC LIMIT ?
+                ) ORDER BY timestamp_ms ASC
+                """,
+                (sym, int(max_snapshots)),
+            ).fetchall()
+            if not snaps:
+                trades = self.load_agg_trades(sym, limit=max_trades)
+                return [], trades
+            start_ms = int(snaps[0]["timestamp_ms"])
+            end_ms = int(snaps[-1]["timestamp_ms"])
+            trades = self._conn.execute(
+                """
+                SELECT * FROM agg_trades
+                WHERE symbol=? AND timestamp_ms >= ? AND timestamp_ms <= ?
+                ORDER BY timestamp_ms ASC LIMIT ?
+                """,
+                (sym, start_ms, end_ms, int(max_trades)),
+            ).fetchall()
+            return [dict(r) for r in snaps], [dict(r) for r in trades]
+
+    def prune_old_ticks(self, max_age_hours: float = 24.0, vacuum: bool = False) -> Dict[str, int]:
+        """Deletes high-volume tick rows older than `max_age_hours` to cap SQLite disk growth."""
+        if max_age_hours <= 0:
+            return {"orderbook_snapshots": 0, "agg_trades": 0, "microstructure_features": 0}
+        cutoff_ms = int((datetime.now(timezone.utc).timestamp() - max_age_hours * 3600.0) * 1000)
+        deleted: Dict[str, int] = {}
+        with self._lock:
+            for tbl in ("orderbook_snapshots", "agg_trades", "microstructure_features"):
+                cur = self._conn.execute(f"DELETE FROM {tbl} WHERE timestamp_ms < ?", (cutoff_ms,))
+                deleted[tbl] = int(cur.rowcount if cur.rowcount is not None else 0)
+            self._conn.commit()
+            if self.db_path != ":memory:":
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception:
+                    pass
+                if vacuum:
+                    self._conn.execute("VACUUM;")
+        return deleted
+
     def get_counts(self) -> Dict[str, int]:
         tables = [
             "candles", "orderbook_snapshots", "agg_trades", "microstructure_features",

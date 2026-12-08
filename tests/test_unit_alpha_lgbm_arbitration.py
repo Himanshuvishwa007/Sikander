@@ -152,6 +152,21 @@ class TestAlphaLgbmArbitration(unittest.TestCase):
         sources = {c.source for c in cands}
         self.assertIn("MOMENTUM_FLOW", sources)
 
+    def test_software_tp_and_trailing_profit_lock(self):
+        # Software TP triggers immediately once unrealized bps >= tp_bps (18 bps)
+        tp_reason = self.alpha.check_microstructure_exit(
+            "SELL", _make_micro(mid_price=1996.2), held_sec=4.0, entry_price=2000.0, peak_unr_bps=19.0
+        )
+        self.assertIsNotNone(tp_reason)
+        self.assertIn("TAKE_PROFIT_HIT", tp_reason)
+
+        # Trailing profit lock arms >= 9 bps peak and locks in gains when retracing <= 55% of peak
+        trail_reason = self.alpha.check_microstructure_exit(
+            "SELL", _make_micro(mid_price=1998.8), held_sec=5.0, entry_price=2000.0, peak_unr_bps=14.0
+        )
+        self.assertIsNotNone(trail_reason)
+        self.assertIn("TRAILING_PROFIT_LOCK", trail_reason)
+
 
 if __name__ == "__main__":
     unittest.main()

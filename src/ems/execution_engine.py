@@ -153,6 +153,11 @@ class BinanceExecutionEngine:
             return order
 
         except Exception as e:
+            err_msg = str(e)
+            if "-5022" in err_msg or "could not be executed as maker" in err_msg.lower():
+                self.oms.transition(order.client_order_id, OrderStatus.EXPIRED)
+                log.info(f"[EMS] Post-Only GTX (-5022) crossed touch for {symbol} ({side} {qty} @ {limit_price}) — skipped")
+                return order
             self.oms.transition(order.client_order_id, OrderStatus.REJECTED)
             log.error(f"[EMS] GTX entry failed for {symbol} ({side} {qty} @ {limit_price}): {e}")
             raise

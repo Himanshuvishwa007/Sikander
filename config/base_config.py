@@ -39,7 +39,7 @@ class BaseConfig:
     context_intervals: Tuple[str, str, str] = ("1m", "5m", "15m")
     record_ticks: bool = True
     book_persist_interval_ms: int = 1000
-    db_retention_hours: float = 24.0
+    db_retention_hours: float = 12.0
 
     # Seconds-Long Position Targets & Hybrid Edge-Gated Execution
     tp_bps: float = 18.0

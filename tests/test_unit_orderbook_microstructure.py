@@ -18,6 +18,16 @@ class TestOrderBookAndMicrostructure(unittest.TestCase):
         self.assertEqual(t.side, "BUY")
         self.assertAlmostEqual(t.signed_qty, 1.25)
 
+        t_raw = normalize_binance_event({"e": "trade", "s": "ETHUSDT", "T": 1005, "t": 9199, "p": "2000.6", "q": "0.5", "m": True})
+        self.assertIsInstance(t_raw, TradeEvent)
+        self.assertEqual(t_raw.side, "SELL")
+        self.assertEqual(t_raw.trade_id, 9199)
+
+        from src.connectivity.ws_client import BinanceWebSocketClient
+        ws_url = BinanceWebSocketClient("ETHUSDT", ws_base_url="wss://fstream.binance.com/ws").build_stream_url()
+        self.assertIn("ethusdt@trade", ws_url)
+        self.assertNotIn("ethusdt@aggTrade", ws_url)
+
         d = normalize_binance_event({"e": "depthUpdate", "s": "ETHUSDT", "E": 1050, "U": 101, "u": 103, "pu": 100, "b": [["2000.0", "5.0"]], "a": [["2000.5", "4.0"]]})
         self.assertIsInstance(d, DepthUpdateEvent)
         self.assertEqual(d.prev_final_id, 100)

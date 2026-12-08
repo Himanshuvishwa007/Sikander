@@ -115,6 +115,8 @@ class SikanderEngine:
         self._last_halt_log_ts: float = 0.0
         self._last_heartbeat_ts: float = time.time()
         self._last_prune_ts: float = time.time()
+        self._last_trade_eval_ms: int = 0
+        self._last_arb_db_ts: float = 0.0
         self._last_reject_reason: str = "NONE"
         self._peak_unr_bps: float = 0.0
 
@@ -209,6 +211,12 @@ class SikanderEngine:
             return None
 
         # 2. Alpha Candidates -> LightGBM Calibration -> Signal Arbitration
+        # At ~200 trades/sec on @trade, throttle idle signal re-eval on TradeEvent to 100ms (DepthUpdate always evaluates)
+        if isinstance(evt, TradeEvent):
+            if micro.timestamp_ms - self._last_trade_eval_ms < 100:
+                return None
+            self._last_trade_eval_ms = micro.timestamp_ms
+
         ctx = self.context.latest_context
         candidates = self.alpha_engine.generate_candidates(micro=micro, ctx=ctx)
         if not candidates:
@@ -240,7 +248,9 @@ class SikanderEngine:
 
         if decision.conflict_detected:
             self.metrics.inc("arb_conflicts")
-        if self.db is not None:
+        now_s = time.time()
+        if self.db is not None and (decision.approved or decision.conflict_detected or (now_s - self._last_arb_db_ts) >= 5.0):
+            self._last_arb_db_ts = now_s
             self.db.record_arbitration(
                 symbol=self.symbol,
                 approved=decision.approved,

@@ -46,7 +46,8 @@ class BinanceWebSocketClient:
 
     def build_stream_url(self) -> str:
         sym = self.symbol.lower()
-        streams = [f"{sym}@depth@{self.depth_speed}", f"{sym}@aggTrade"]
+        # Binance USDT-M Futures delivers active real-time executions on @trade (@aggTrade is silent/deprecated on fstream)
+        streams = [f"{sym}@depth@{self.depth_speed}", f"{sym}@trade"]
         for iv in self.intervals:
             streams.append(f"{sym}@kline_{iv}")
         return f"{self.ws_base_url}/stream?streams={'/'.join(streams)}"

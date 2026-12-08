@@ -22,6 +22,7 @@ class TradingDatabase:
             parent = os.path.dirname(os.path.abspath(db_path))
             os.makedirs(parent, exist_ok=True)
         self._lock = threading.RLock()
+        self._pending_trade_commits: int = 0
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         if db_path != ":memory:":
@@ -233,7 +234,10 @@ class TradingDatabase:
                 "INSERT INTO agg_trades (timestamp_ms, symbol, trade_id, price, qty, is_buyer_maker) VALUES (?, ?, ?, ?, ?, ?)",
                 (int(timestamp_ms), symbol, int(trade_id), float(price), float(qty), 1 if is_buyer_maker else 0),
             )
-            self._conn.commit()
+            self._pending_trade_commits += 1
+            if self._pending_trade_commits >= 50:
+                self._conn.commit()
+                self._pending_trade_commits = 0
 
     def record_microstructure_features(self, timestamp_ms: int, symbol: str, features: Dict[str, float]) -> None:
         with self._lock:
@@ -456,6 +460,8 @@ class TradingDatabase:
         parent = os.path.dirname(os.path.abspath(dest_path))
         os.makedirs(parent, exist_ok=True)
         with self._lock:
+            self._conn.commit()
+            self._pending_trade_commits = 0
             dest_conn = sqlite3.connect(dest_path)
             try:
                 self._conn.backup(dest_conn)
@@ -464,4 +470,8 @@ class TradingDatabase:
 
     def close(self) -> None:
         with self._lock:
+            try:
+                self._conn.commit()
+            except Exception:
+                pass
             self._conn.close()

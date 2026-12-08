@@ -13,6 +13,7 @@ from typing import Dict, Any, List, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from config import get_config
 from config.base_config import BaseConfig
 from src.market_data.orderbook import LocalOrderBook
 from src.microstructure.features import MicrostructureEngine
@@ -201,12 +202,17 @@ def run_event_replay(
 
 def main():
     parser = argparse.ArgumentParser(description="Sikander Event-Driven Microstructure Replay Backtester")
+    parser.add_argument("--env", type=str, default=None, choices=["dev", "test", "prod"],
+                        help="Load configuration from specified environment")
     parser.add_argument("--db", type=str, default="data/sikander_ticks.db")
     parser.add_argument("--symbol", type=str, default="ETHUSDT")
+    parser.add_argument("--no-ml", action="store_true", help="Disable ML filter & edge override (quant-only replay)")
     parser.add_argument("--synthetic", action="store_true", help="Run offline synthetic multi-regime L2 replay")
     args = parser.parse_args()
 
-    cfg = BaseConfig()
+    cfg = get_config(args.env) if args.env else BaseConfig()
+    if args.no_ml:
+        cfg.use_ml_filter = False
     if not args.synthetic and os.path.exists(args.db):
         events = load_sqlite_event_stream(args.db, args.symbol.upper())
         source_label = f"RECORDED SQLITE ({len(events):,} events)"

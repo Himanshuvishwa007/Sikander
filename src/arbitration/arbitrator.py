@@ -84,7 +84,7 @@ class SignalArbitrator:
             if use_ml and ml_res.calibrated and not ml_res.approved:
                 continue
 
-            gross_edge = ml_res.expected_edge_bps if ml_res.calibrated else cand.expected_edge_bps
+            gross_edge = ml_res.expected_edge_bps if (use_ml and ml_res.calibrated) else cand.expected_edge_bps
             exec_mode, net_edge = self._compute_execution_mode_and_net_edge(
                 gross_edge_bps=gross_edge,
                 confidence=ml_res.probability,
@@ -130,7 +130,7 @@ class SignalArbitrator:
             chosen = _side_best(buy_entries) if buy_entries else _side_best(sell_entries)
 
         top_cand, top_ml, top_mode, eff_net, combined_src = chosen
-        gross = top_ml.expected_edge_bps if top_ml.calibrated else top_cand.expected_edge_bps
+        gross = top_ml.expected_edge_bps if (use_ml and top_ml.calibrated) else top_cand.expected_edge_bps
         return ArbitratedDecision(
             approved=True,
             side=top_cand.side,

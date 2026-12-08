@@ -167,6 +167,17 @@ class TestAlphaLgbmArbitration(unittest.TestCase):
         self.assertIsNotNone(trail_reason)
         self.assertIn("TRAILING_PROFIT_LOCK", trail_reason)
 
+    def test_use_ml_filter_false_ignores_negative_calibrated_ml_edge(self):
+        cfg_no_ml = BaseConfig(use_ml_filter=False)
+        arb_no_ml = SignalArbitrator(cfg_no_ml)
+        micro = _make_micro()
+        cands = [CandidateSignal("MOMENTUM_FLOW", "BUY", 1.5, 12.0, 30.0, "buy")]
+        ml_neg = {0: MLPredictionResult(0.32, -2.4, False, True, "VETOED")}
+        dec = arb_no_ml.arbitrate(cands, ml_neg, micro)
+        self.assertTrue(dec.approved)
+        self.assertEqual(dec.side, "BUY")
+        self.assertAlmostEqual(dec.gross_edge_bps, 12.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

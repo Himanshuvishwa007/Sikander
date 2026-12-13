@@ -232,6 +232,7 @@ class BinanceExchange:
             "side": side,
             "type": "MARKET",
             "quantity": qty,
+            "newOrderRespType": "RESULT",
         }
         if reduce_only:
             kwargs["reduceOnly"] = True

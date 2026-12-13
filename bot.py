@@ -85,8 +85,13 @@ def main():
         ml_engine=ml_engine,
     )
 
+    shutting_down = {"active": False}
+
     def _shutdown(signum, frame):
-        log.info("Shutdown signal received — flattening/cancelling open orders...")
+        if shutting_down["active"]:
+            return
+        shutting_down["active"] = True
+        log.info("Shutdown signal received — closing open positions, confirming flat, and cancelling orders...")
         engine.stop()
         sys.exit(0)
 

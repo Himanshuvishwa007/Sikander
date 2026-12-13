@@ -38,7 +38,19 @@ class BinanceExecutionEngine:
             resp = self.exchange.create_market_order(symbol=symbol, side=side, qty=qty)
             ex_id = str(resp.get("orderId", "")) if isinstance(resp, dict) else ""
             avg_p = float(resp.get("avgPrice", ref_price) or ref_price) if isinstance(resp, dict) else ref_price
-            exec_q = float(resp.get("executedQty", qty) or qty) if isinstance(resp, dict) else qty
+            exec_q = float(resp.get("executedQty", 0.0) or 0.0) if isinstance(resp, dict) else 0.0
+            if exec_q <= 0.0 and ex_id:
+                try:
+                    st = self.exchange.get_order_status(symbol, ex_id)
+                    if isinstance(st, dict):
+                        exec_q = float(st.get("executedQty", 0.0) or 0.0)
+                        avg_p = float(st.get("avgPrice", avg_p) or avg_p)
+                except Exception:
+                    pass
+            if exec_q <= 0.0:
+                self.oms.transition(order.client_order_id, OrderStatus.UNKNOWN, exchange_order_id=ex_id or None)
+                log.warning(f"[EMS] Market entry for {symbol} reported executedQty=0 — marked UNKNOWN for position sync")
+                return order
             self.oms.transition(
                 order.client_order_id,
                 OrderStatus.FILLED,
@@ -132,20 +144,70 @@ class BinanceExecutionEngine:
                                 filled_qty=cur_q,
                             )
                         if cur_s in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED"):
-                            self.oms.transition(
-                                order.client_order_id,
-                                OrderStatus.CANCELLED if "CANCEL" in cur_s else OrderStatus.EXPIRED,
-                                exchange_order_id=ex_id,
-                                fill_price=cur_p if cur_q > 0 else None,
-                                filled_qty=cur_q,
-                            )
+                            if cur_q > 0:
+                                self.oms.transition(
+                                    order.client_order_id,
+                                    OrderStatus.PARTIALLY_FILLED,
+                                    exchange_order_id=ex_id,
+                                    fill_price=cur_p,
+                                    filled_qty=cur_q,
+                                )
+                            else:
+                                self.oms.transition(
+                                    order.client_order_id,
+                                    OrderStatus.CANCELLED if "CANCEL" in cur_s else OrderStatus.EXPIRED,
+                                    exchange_order_id=ex_id,
+                                    fill_price=None,
+                                    filled_qty=0.0,
+                                )
                             return order
                 except Exception:
                     break
 
-            # Timeout reached: cancel open GTX order remainder cleanly
+            # Timeout or polling error: attempt cancel, then ALWAYS re-query authoritative order status
             if ex_id:
-                self.exchange.cancel_order(symbol, ex_id)
+                try:
+                    self.exchange.cancel_order(symbol, ex_id)
+                except Exception:
+                    pass
+                try:
+                    st = self.exchange.get_order_status(symbol, ex_id)
+                except Exception as st_err:
+                    log.warning(f"[EMS] Post-cancel status read failed for {symbol} ({ex_id}): {st_err}")
+                    st = None
+
+                if isinstance(st, dict):
+                    cur_s = str(st.get("status", "NEW")).upper()
+                    cur_q = float(st.get("executedQty", order.filled_qty) or order.filled_qty)
+                    cur_p = float(st.get("avgPrice", order.avg_fill_price or avg_p) or avg_p)
+                    if cur_q > 0.0:
+                        final_status = OrderStatus.FILLED if (cur_s == "FILLED" or cur_q >= qty) else OrderStatus.PARTIALLY_FILLED
+                        self.oms.transition(
+                            order.client_order_id,
+                            final_status,
+                            exchange_order_id=ex_id,
+                            fill_price=cur_p,
+                            filled_qty=cur_q,
+                        )
+                        return order
+                    if cur_s in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED"):
+                        self.oms.transition(
+                            order.client_order_id,
+                            OrderStatus.CANCELLED if "CANCEL" in cur_s else OrderStatus.EXPIRED,
+                            exchange_order_id=ex_id,
+                        )
+                        return order
+                    # Authoritative status readable with 0 executedQty after cancel
+                    self.oms.transition(order.client_order_id, OrderStatus.CANCELLED, exchange_order_id=ex_id)
+                    return order
+
+                # Status could not be read: never assume unfilled unless poll already recorded fill qty
+                if order.filled_qty > 0.0:
+                    self.oms.transition(order.client_order_id, OrderStatus.PARTIALLY_FILLED, exchange_order_id=ex_id)
+                else:
+                    self.oms.transition(order.client_order_id, OrderStatus.UNKNOWN, exchange_order_id=ex_id)
+                return order
+
             if order.filled_qty > 0:
                 self.oms.transition(order.client_order_id, OrderStatus.PARTIALLY_FILLED)
             else:

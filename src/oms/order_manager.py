@@ -22,6 +22,7 @@ class OrderStatus(Enum):
     CANCELLED = "CANCELLED"
     EXPIRED = "EXPIRED"
     REJECTED = "REJECTED"
+    UNKNOWN = "UNKNOWN"
 
 
 @dataclass

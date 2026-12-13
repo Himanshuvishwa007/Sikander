@@ -1,6 +1,23 @@
 import os
 from dataclasses import dataclass, field
-from typing import List, Tuple
+from typing import Dict, List, Tuple
+
+
+def load_env_mapping(*filepaths: str) -> Dict[str, str]:
+    """Reads .env files into a localized dict over os.environ without mutating global os.environ."""
+    env: Dict[str, str] = dict(os.environ)
+    for filepath in filepaths:
+        if os.path.exists(filepath):
+            try:
+                with open(filepath, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line and not line.startswith("#") and "=" in line:
+                            k, v = line.split("=", 1)
+                            env[k.strip()] = v.strip().strip("'\"")
+            except Exception:
+                pass
+    return env
 
 
 def load_dotenv_file(filepath: str, override: bool = True):

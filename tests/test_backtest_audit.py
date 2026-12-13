@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 from config.base_config import BaseConfig
 from backtest import run_event_replay
@@ -16,7 +18,11 @@ class TestBacktestAudit(unittest.TestCase):
         self.assertIsNotNone(model)
         self.assertIn(backend, ("lightgbm", "hist_gradient_boosting"))
 
-        res = run_event_replay(events, cfg, symbol="ETHUSDT")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_model = os.path.join(tmpdir, "lgbm_audit.joblib")
+            LightGBMMetaEngine.save_bundle(tmp_model, model, backend, calibration_method="sigmoid")
+            cfg.ml_model_path = tmp_model
+            res = run_event_replay(events, cfg, symbol="ETHUSDT")
         self.assertGreater(res["trades_count"], 5)
         self.assertGreater(res["avg_hold_sec"], 0.0)
         self.assertLessEqual(res["avg_hold_sec"], cfg.max_hold_sec + 1.0)

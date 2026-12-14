@@ -236,7 +236,8 @@ class AlphaEngine:
         if sl_bps > 0 and unr_bps <= -sl_bps:
             return f"STOP_LOSS_HIT ({unr_bps:.1f}bps <= -{sl_bps:.1f}bps)"
 
-        if held_sec < 2.0:
+        min_hold = max(0.0, float(getattr(self.config, "min_hold_sec", 2.0)))
+        if held_sec < min_hold:
             return None
 
         trail_arm = max(8.0, tp_bps * 0.5)

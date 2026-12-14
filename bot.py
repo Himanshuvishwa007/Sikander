@@ -71,6 +71,8 @@ def main():
         base_url=config.base_url,
         testnet=(config.trading_mode == "testnet"),
         proxy=getattr(config, "proxy", "") or None,
+        paper_mode=(config.trading_mode == "paper"),
+        sim_balance=float(getattr(config, "sim_wallet_balance", 5.0)),
     )
 
     ml_engine = LightGBMMetaEngine(

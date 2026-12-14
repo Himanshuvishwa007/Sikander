@@ -7,7 +7,7 @@ class DevConfig(BaseConfig):
     """Development environment configuration (Paper trading, debug logging)."""
     app_env: str = "dev"
     trading_mode: str = "paper"
-    sim_wallet_balance: float = 100.0
+    sim_wallet_balance: float = 5.0
 
     @classmethod
     def from_env(cls) -> "DevConfig":
@@ -26,6 +26,7 @@ class DevConfig(BaseConfig):
         cfg.tp_pct_min = cfg.tp_bps / 10000.0
         cfg.sl_pct = cfg.sl_bps / 10000.0
         cfg.max_hold_sec = float(env.get("MAX_HOLD_SEC", str(cfg.max_hold_sec)))
+        cfg.min_hold_sec = float(env.get("MIN_HOLD_SEC", str(cfg.min_hold_sec)))
         cfg.cooldown_sec = float(env.get("COOLDOWN_SEC", str(cfg.cooldown_sec)))
         cfg.loss_cooldown_sec = float(env.get("LOSS_COOLDOWN_SEC", str(cfg.loss_cooldown_sec)))
         cfg.execution_mode = env.get("EXECUTION_MODE", cfg.execution_mode).lower()
@@ -42,7 +43,7 @@ class DevConfig(BaseConfig):
         cfg.ml_edge_margin = float(env.get("ML_EDGE_MARGIN", "0.03"))
         cfg.min_atr_pct = float(env.get("MIN_ATR_PCT", "0.0008"))
 
-        cfg.sim_wallet_balance = float(env.get("SIM_WALLET_BALANCE", "100.0"))
+        cfg.sim_wallet_balance = float(env.get("SIM_WALLET_BALANCE", "5.0"))
         cfg.wallet_risk_fraction = float(env.get("WALLET_RISK_FRACTION", "1.0"))
         cfg.db_path = env.get("DB_PATH", "data/sikander.db")
         cfg.data_feed = env.get("FEED_MODE", env.get("DATA_FEED", "auto")).lower()

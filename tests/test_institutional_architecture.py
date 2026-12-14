@@ -433,6 +433,214 @@ class TestInstitutionalArchitecture(unittest.TestCase):
         mock_ex.cancel_all_algo_orders.assert_called_once_with("ETHUSDT", ["sl-shut", "tp-shut"])
         self.assertFalse(engine.in_trade)
 
+    def _setup_delayed_fill_engine(self, min_hold_sec=2.0):
+        mock_ex = MagicMock()
+        mock_ex.get_position.return_value = 0.0
+        mock_ex.get_equity.return_value = 5.5
+        mock_ex.get_balance.return_value = 5.5
+        mock_ex.get_position_entry.return_value = 1420.0
+        mock_ex.create_limit_order.return_value = {
+            "orderId": "gtx-delay", "status": "NEW", "avgPrice": "0", "executedQty": "0"
+        }
+        ts = 1700005000000
+        # Signal fires at ts + 150; exchange reports fill 2000ms later (ts + 2150)
+        mock_ex.get_order_status.return_value = {
+            "orderId": "gtx-delay",
+            "status": "FILLED",
+            "avgPrice": "1420.0",
+            "executedQty": "0.015",
+            "updateTime": ts + 2150,
+        }
+        mock_ex.place_algo_order.side_effect = ["sl-delay", "tp-delay"]
+        mock_ex.create_market_order.return_value = {
+            "orderId": "exit-delay", "status": "FILLED", "avgPrice": "1419.50", "executedQty": "0.015"
+        }
+        engine = self._make_live_style_engine(mock_ex, max_hold_sec=600.0, tp_bps=25.0, sl_bps=15.0)
+        engine.config.min_hold_sec = min_hold_sec
+        engine.config.gtx_timeout_ms = 50
+        engine.preload_data()
+        dec = self._drive_buy_signal(engine, ts, update_id_start=101)
+        self.assertIsNotNone(dec)
+        self.assertTrue(dec.approved)
+        self.assertTrue(engine.in_trade)
+        self.assertEqual(engine.entry_ts_ms, ts + 2150)
+        return engine, mock_ex, ts + 2150
+
+    def test_delayed_fill_adverse_flow_3_4bps_stays_open_until_min_hold_sec(self):
+        engine, mock_ex, fill_ts = self._setup_delayed_fill_engine(min_hold_sec=2.0)
+
+        # Send strong sell flow and drop mid -3.4 bps (1419.517) ONLY 1.0s after fill (< MIN_HOLD_SEC=2.0s),
+        # even though it is >3.0s since signal time!
+        for tid in range(6):
+            engine.process_event({
+                "e": "aggTrade", "s": "ETHUSDT", "T": fill_ts + 800 + tid * 20, "a": 9000 + tid,
+                "p": "1419.50", "q": "10.0", "m": True,
+            })
+        engine.process_event({
+            "e": "depthUpdate", "s": "ETHUSDT", "E": fill_ts + 1000, "U": 102, "u": 102, "pu": 101,
+            "b": [["1420.00", "0"], ["1419.90", "0"], ["1419.80", "0"], ["1419.50", "2.0"], ["1419.40", "2.0"]],
+            "a": [["1419.534", "30.0"], ["1420.10", "0"], ["1420.20", "0"], ["1420.30", "0"]],
+        })
+        self.assertTrue(engine.in_trade)
+        mock_ex.create_market_order.assert_not_called()
+
+        # Once MIN_HOLD_SEC (2.0s) has elapsed after the fill (at fill_ts + 2100), adverse flow exits + logs Held/Move
+        for tid in range(6):
+            engine.process_event({
+                "e": "aggTrade", "s": "ETHUSDT", "T": fill_ts + 1950 + tid * 20, "a": 9100 + tid,
+                "p": "1419.50", "q": "10.0", "m": True,
+            })
+        with self.assertLogs("Sikander.PostTrade", level="INFO") as cm:
+            engine.process_event({
+                "e": "depthUpdate", "s": "ETHUSDT", "E": fill_ts + 2100, "U": 103, "u": 103, "pu": 102,
+                "b": [["1419.50", "1.5"]],
+                "a": [["1419.534", "35.0"]],
+            })
+        self.assertFalse(engine.in_trade)
+        mock_ex.create_market_order.assert_called_once()
+        close_log = "\n".join(cm.output)
+        self.assertIn("Reason=MICRO_FLOW_FLIP_BEAR", close_log)
+        self.assertIn("Held=2.1s", close_log)
+        self.assertIn("Move=", close_log)
+
+    def test_price_16bps_against_right_after_fill_triggers_stop_loss_immediately(self):
+        engine, mock_ex, fill_ts = self._setup_delayed_fill_engine(min_hold_sec=2.0)
+
+        # Only 0.2s after fill (< min_hold_sec), price drops -16 bps against BUY @ 1420.0 -> ~1417.728
+        engine.process_event({
+            "e": "depthUpdate", "s": "ETHUSDT", "E": fill_ts + 200, "U": 102, "u": 102, "pu": 101,
+            "b": [["1420.00", "0"], ["1419.90", "0"], ["1419.80", "0"], ["1417.70", "5.0"]],
+            "a": [["1420.10", "0"], ["1420.20", "0"], ["1420.30", "0"], ["1417.75", "15.0"]],
+        })
+        self.assertFalse(engine.in_trade)
+        mock_ex.create_market_order.assert_called_once()
+        self.assertTrue(mock_ex.create_market_order.call_args.kwargs.get("reduce_only"))
+
+    def test_paper_mode_zero_private_calls_and_post_only_trade_through_fill(self):
+        from src.exchange import BinanceExchange
+        from src.engine import SikanderEngine
+        from src.ml.lgbm_engine import LightGBMMetaEngine
+
+        mock_client = MagicMock()
+        mock_client.futures_exchange_info.return_value = {
+            "symbols": [{
+                "symbol": "ETHUSDT",
+                "filters": [
+                    {"filterType": "LOT_SIZE", "stepSize": "0.001"},
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5.0"},
+                ],
+            }]
+        }
+        mock_client.futures_klines.return_value = [
+            [1700000000000 + i * 60000, "1419", "1421", "1418", "1420", "100", 1700000059999]
+            for i in range(25)
+        ]
+        mock_client.futures_order_book.return_value = {
+            "lastUpdateId": 100,
+            "bids": [["1420.00", "10.0"], ["1419.80", "10.0"]],
+            "asks": [["1420.10", "10.0"], ["1420.20", "10.0"]],
+        }
+        mock_client.futures_symbol_ticker.return_value = {"symbol": "ETHUSDT", "price": "1420.05"}
+
+        ex = BinanceExchange("key", "secret", paper_mode=True, sim_balance=5.0)
+        ex.client = mock_client
+        ex.session = MagicMock()
+
+        cfg = get_config("dev")
+        cfg.trading_mode = "paper"
+        cfg.leverage = 5
+        cfg.use_ml_filter = False
+        cfg.min_hold_sec = 0.0
+        engine = SikanderEngine(
+            symbol="ETHUSDT",
+            config=cfg,
+            exchange=ex,
+            ml_engine=LightGBMMetaEngine(model_path="models/non_existent_lgbm.joblib"),
+            db=self.db,
+        )
+        engine.preload_data()
+        self.assertAlmostEqual(ex.get_balance("USDT"), 5.0, places=2)
+        self.assertAlmostEqual(ex.get_equity("USDT"), 5.0, places=2)
+
+        # Post-only GTX order at 1420.00 rests NEW and must NOT fill on touch or equality trade
+        ex.on_paper_book_update("ETHUSDT", 1420.00, 1420.10, 1700001000000)
+        ord_resp = ex.create_limit_order("ETHUSDT", "BUY", 0.015, 1420.00, time_in_force="GTX")
+        self.assertEqual(ord_resp["status"], "NEW")
+        ex.on_paper_market_trade("ETHUSDT", 1420.00, 1700001000500)
+        self.assertEqual(ex.get_order_status("ETHUSDT", ord_resp["orderId"])["status"], "NEW")
+        self.assertEqual(ex.get_position("ETHUSDT"), 0.0)
+
+        # Market trades strictly through 1420.00 (1419.99 < 1420.00) -> fills cleanly in memory
+        ex.on_paper_market_trade("ETHUSDT", 1419.99, 1700001001000)
+        st = ex.get_order_status("ETHUSDT", ord_resp["orderId"])
+        self.assertEqual(st["status"], "FILLED")
+        self.assertAlmostEqual(float(st["executedQty"]), 0.015, places=3)
+        self.assertAlmostEqual(ex.get_position("ETHUSDT"), 0.015, places=3)
+
+        # Market exit & algo brackets simulated in memory without touching private client or session
+        ex.set_leverage("ETHUSDT", 5)
+        aid = ex.place_algo_order("ETHUSDT", "SELL", "STOP_MARKET", 1417.0, 0.015)
+        ex.cancel_algo_order("ETHUSDT", aid)
+        ex.create_market_order("ETHUSDT", "SELL", 0.015, reduce_only=True)
+        self.assertEqual(ex.get_position("ETHUSDT"), 0.0)
+        ex.cancel_all_algo_orders("ETHUSDT")
+
+        mock_client.futures_change_leverage.assert_not_called()
+        mock_client.futures_account.assert_not_called()
+        mock_client.futures_position_information.assert_not_called()
+        mock_client.futures_create_order.assert_not_called()
+        mock_client.futures_get_order.assert_not_called()
+        mock_client.futures_cancel_order.assert_not_called()
+        mock_client.futures_get_open_orders.assert_not_called()
+        mock_client.futures_cancel_all_open_orders.assert_not_called()
+        ex.session.post.assert_not_called()
+        ex.session.delete.assert_not_called()
+
+    def test_ml_filter_off_ignores_model_probability_completely(self):
+        from src.alpha.alpha_engine import CandidateSignal
+        from src.arbitration.arbitrator import SignalArbitrator
+        from src.ml.lgbm_engine import MLPredictionResult
+        from tests.test_unit_alpha_lgbm_arbitration import _make_micro
+
+        cfg = BaseConfig(use_ml_filter=False, execution_mode="hybrid")
+        arb = SignalArbitrator(cfg)
+        micro = _make_micro(spread_bps=0.5)
+        cands = [
+            CandidateSignal("MOMENTUM_FLOW", "BUY", 1.2, 12.0, 30.0, "c1"),
+            CandidateSignal("STAT_ZSCORE_MICRO", "BUY", 1.6, 15.0, 30.0, "c2"),
+        ]
+        ml_a = {
+            0: MLPredictionResult(0.95, 25.0, True, True, "HIGH"),
+            1: MLPredictionResult(0.15, -5.0, False, True, "LOW"),
+        }
+        ml_b = {
+            0: MLPredictionResult(0.10, -8.0, False, True, "LOW"),
+            1: MLPredictionResult(0.92, 22.0, True, True, "HIGH"),
+        }
+        dec_a = arb.arbitrate(cands, ml_a, micro)
+        dec_b = arb.arbitrate(cands, ml_b, micro)
+
+        self.assertEqual(dec_a, dec_b)
+        self.assertTrue(dec_a.approved)
+        self.assertEqual(dec_a.execution_mode, "MAKER_GTX")
+        self.assertEqual(dec_a.side, "BUY")
+
+    def test_maker_entry_net_edge_subtracts_7_bps(self):
+        from src.alpha.alpha_engine import CandidateSignal
+        from src.arbitration.arbitrator import SignalArbitrator
+        from tests.test_unit_alpha_lgbm_arbitration import _make_micro
+
+        cfg = BaseConfig(use_ml_filter=False, execution_mode="hybrid")
+        self.assertAlmostEqual(cfg.maker_fee_bps, 7.0)
+        self.assertAlmostEqual(cfg.taker_fee_bps, 10.0)
+        arb = SignalArbitrator(cfg)
+        cand = [CandidateSignal("MOMENTUM_FLOW", "BUY", 1.5, 12.0, 30.0, "c1")]
+        dec = arb.arbitrate(cand, {}, _make_micro(spread_bps=0.5))
+        self.assertTrue(dec.approved)
+        self.assertEqual(dec.execution_mode, "MAKER_GTX")
+        self.assertAlmostEqual(dec.expected_net_edge_bps, 5.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,6 +31,7 @@ class ProdConfig(BaseConfig):
         cfg.tp_pct_min = cfg.tp_bps / 10000.0
         cfg.sl_pct = cfg.sl_bps / 10000.0
         cfg.max_hold_sec = float(env.get("MAX_HOLD_SEC", str(cfg.max_hold_sec)))
+        cfg.min_hold_sec = float(env.get("MIN_HOLD_SEC", str(cfg.min_hold_sec)))
         cfg.cooldown_sec = float(env.get("COOLDOWN_SEC", str(cfg.cooldown_sec)))
         cfg.loss_cooldown_sec = float(env.get("LOSS_COOLDOWN_SEC", str(cfg.loss_cooldown_sec)))
         cfg.execution_mode = env.get("EXECUTION_MODE", cfg.execution_mode).lower()

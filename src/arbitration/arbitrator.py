@@ -39,9 +39,10 @@ class SignalArbitrator:
         spread_bps: float,
     ) -> Tuple[str, float]:
         pref = str(getattr(self.config, "execution_mode", "hybrid")).lower()
-        maker_fee = float(getattr(self.config, "maker_fee_bps", 4.0))
+        maker_fee = float(getattr(self.config, "maker_fee_bps", 7.0))
         taker_fee = float(getattr(self.config, "taker_fee_bps", 10.0))
         min_edge = float(getattr(self.config, "min_net_edge_bps", 1.5))
+        use_ml = bool(getattr(self.config, "use_ml_filter", True))
 
         net_maker = gross_edge_bps - maker_fee
         net_taker = gross_edge_bps - taker_fee - spread_bps
@@ -50,6 +51,10 @@ class SignalArbitrator:
             return "MAKER_GTX", net_maker
         if pref == "taker_market":
             return "TAKER_MARKET", net_taker
+
+        # Without ML filter, hybrid mode strictly uses maker entries only (no probability-gated taker orders)
+        if not use_ml:
+            return "MAKER_GTX", net_maker
 
         # Hybrid Edge-Gated: use TAKER_MARKET only on high-conviction urgency clearing spread+taker fees
         if confidence >= 0.65 and net_taker >= min_edge + 1.5:
@@ -73,21 +78,26 @@ class SignalArbitrator:
         conflict_margin = float(getattr(self.config, "conflict_edge_margin_bps", 2.0))
         use_ml = bool(getattr(self.config, "use_ml_filter", True))
 
-        buy_entries: List[Tuple[CandidateSignal, MLPredictionResult, str, float]] = []
-        sell_entries: List[Tuple[CandidateSignal, MLPredictionResult, str, float]] = []
+        buy_entries: List[Tuple[CandidateSignal, Optional[MLPredictionResult], str, float]] = []
+        sell_entries: List[Tuple[CandidateSignal, Optional[MLPredictionResult], str, float]] = []
 
         for idx, cand in enumerate(candidates):
-            ml_res = ml_results.get(idx)
-            if ml_res is None:
-                ml_res = MLPredictionResult(0.55, cand.expected_edge_bps, True, False, "NO_ML")
+            if use_ml:
+                ml_res = ml_results.get(idx)
+                if ml_res is None:
+                    ml_res = MLPredictionResult(0.55, cand.expected_edge_bps, True, False, "NO_ML")
+                if ml_res.calibrated and not ml_res.approved:
+                    continue
+                gross_edge = ml_res.expected_edge_bps if ml_res.calibrated else cand.expected_edge_bps
+                conf_for_mode = ml_res.probability
+            else:
+                ml_res = None
+                gross_edge = cand.expected_edge_bps
+                conf_for_mode = 0.0
 
-            if use_ml and ml_res.calibrated and not ml_res.approved:
-                continue
-
-            gross_edge = ml_res.expected_edge_bps if (use_ml and ml_res.calibrated) else cand.expected_edge_bps
             exec_mode, net_edge = self._compute_execution_mode_and_net_edge(
                 gross_edge_bps=gross_edge,
-                confidence=ml_res.probability,
+                confidence=conf_for_mode,
                 spread_bps=micro.spread_bps,
             )
             if net_edge < min_net_edge:
@@ -107,8 +117,11 @@ class SignalArbitrator:
             )
 
         # Aggregate weighted score per side; boost slightly on multi-alpha consensus
-        def _side_best(entries: List[Tuple[CandidateSignal, MLPredictionResult, str, float]]):
-            entries_sorted = sorted(entries, key=lambda x: x[3] * x[1].probability, reverse=True)
+        def _side_best(entries: List[Tuple[CandidateSignal, Optional[MLPredictionResult], str, float]]):
+            if use_ml:
+                entries_sorted = sorted(entries, key=lambda x: x[3] * (x[1].probability if x[1] else 0.55), reverse=True)
+            else:
+                entries_sorted = sorted(entries, key=lambda x: (x[3], x[0].raw_score), reverse=True)
             top_cand, top_ml, top_mode, top_net = entries_sorted[0]
             consensus_bonus = 1.0 * (len(entries_sorted) - 1)
             return top_cand, top_ml, top_mode, top_net + consensus_bonus, "+".join(e[0].source for e in entries_sorted)
@@ -130,15 +143,17 @@ class SignalArbitrator:
             chosen = _side_best(buy_entries) if buy_entries else _side_best(sell_entries)
 
         top_cand, top_ml, top_mode, eff_net, combined_src = chosen
-        gross = top_ml.expected_edge_bps if (use_ml and top_ml.calibrated) else top_cand.expected_edge_bps
+        gross = top_ml.expected_edge_bps if (use_ml and top_ml and top_ml.calibrated) else top_cand.expected_edge_bps
+        out_conf = top_ml.probability if (use_ml and top_ml is not None) else 0.0
+        ml_tag = f"P={out_conf*100:.1f}%" if use_ml else "ML=OFF"
         return ArbitratedDecision(
             approved=True,
             side=top_cand.side,
             source=combined_src,
             execution_mode=top_mode,
-            confidence=top_ml.probability,
+            confidence=out_conf,
             gross_edge_bps=gross,
             expected_net_edge_bps=eff_net,
             conflict_detected=conflict,
-            reason=f"ARB_OK ({combined_src} | {top_mode} | NetEdge={eff_net:+.2f}bps | P={top_ml.probability*100:.1f}%)",
+            reason=f"ARB_OK ({combined_src} | {top_mode} | NetEdge={eff_net:+.2f}bps | {ml_tag})",
         )

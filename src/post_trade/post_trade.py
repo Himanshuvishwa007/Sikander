@@ -55,6 +55,7 @@ class PostTradeSystem:
         exit_reason: str = "EXCHANGE_CLOSE",
         leverage: int = 3,
         duration_candles: int = 1,
+        held_sec: float = 0.0,
     ) -> ClosedTradeSummary:
         """
         Reconciles a closed position, updates PMS equity, closes OMS brackets,
@@ -62,8 +63,10 @@ class PostTradeSystem:
         """
         if side == "BUY":
             gross = (exit_price - entry_price) * quantity
+            move_bps = ((exit_price - entry_price) / entry_price) * 10000.0 if entry_price > 0 else 0.0
         else:
             gross = (entry_price - exit_price) * quantity
+            move_bps = ((entry_price - exit_price) / entry_price) * 10000.0 if entry_price > 0 else 0.0
 
         fee = (entry_price * quantity + exit_price * quantity) * self.fee_rate_per_side
         net = gross - fee
@@ -95,7 +98,7 @@ class PostTradeSystem:
                     status="RECONCILED_FLAT",
                     local_qty=0.0,
                     exchange_qty=0.0,
-                    details={"exit_reason": exit_reason, "net_pnl": round(net, 4)},
+                    details={"exit_reason": exit_reason, "net_pnl": round(net, 4), "held_sec": round(held_sec, 2), "move_bps": round(move_bps, 2)},
                 )
 
         if self.recorder is not None and self.pms is not None:
@@ -109,7 +112,8 @@ class PostTradeSystem:
 
         log.info(
             f"[{self.symbol}] [PostTrade] Reconciled {side} close @ {exit_price:.2f} | "
-            f"Reason={exit_reason} | Gross={gross:+.4f} | Fee={fee:.4f} | Net={net:+.4f} USDT ({pnl_pct:+.2f}%)"
+            f"Reason={exit_reason} | Held={held_sec:.1f}s | Move={move_bps:+.2f}bps | "
+            f"Gross={gross:+.4f} | Fee={fee:.4f} | Net={net:+.4f} USDT ({pnl_pct:+.2f}%)"
         )
 
         return ClosedTradeSummary(

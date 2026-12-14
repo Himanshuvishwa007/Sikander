@@ -64,11 +64,12 @@ class BaseConfig:
     tp_pct_min: float = 0.0018
     sl_pct: float = 0.0012
     max_hold_sec: float = 30.0
+    min_hold_sec: float = 2.0
     cooldown_sec: float = 1.0
     loss_cooldown_sec: float = 3.0
     execution_mode: str = "hybrid"       # "hybrid", "maker_gtx", "taker_market"
     gtx_timeout_ms: int = 1500
-    maker_fee_bps: float = 4.0           # 0.02% * 2 round-trip
+    maker_fee_bps: float = 7.0           # 2bps entry + 5bps market exit
     taker_fee_bps: float = 10.0          # 0.05% * 2 round-trip
 
     # Arbitration & Pre-Trade Risk Limits
@@ -91,7 +92,7 @@ class BaseConfig:
     # Portfolio Management (PMS)
     min_wallet_balance: float = 5.0
     wallet_risk_fraction: float = 1.0
-    sim_wallet_balance: float = 100.0
+    sim_wallet_balance: float = 5.0
 
     # Legacy compatibility attributes retained cleanly for optional checks
     vwap_period: int = 288

@@ -28,6 +28,21 @@ class BinanceExecutionEngine:
     def get_filters(self, symbol: str) -> Dict[str, float]:
         return self.exchange.get_symbol_filters(symbol)
 
+    @staticmethod
+    def _extract_fill_ts_ms(payload: Any) -> Optional[int]:
+        if not isinstance(payload, dict):
+            return None
+        for key in ("updateTime", "transactTime"):
+            val = payload.get(key)
+            if val is not None:
+                try:
+                    ts = int(val)
+                    if ts > 0:
+                        return ts
+                except (TypeError, ValueError):
+                    pass
+        return None
+
     def submit_market_entry(self, symbol: str, side: str, qty: float, ref_price: float) -> ManagedOrder:
         """Creates OMS order, dispatches MARKET order to Binance, and updates state."""
         order = self.oms.create_order(
@@ -39,12 +54,14 @@ class BinanceExecutionEngine:
             ex_id = str(resp.get("orderId", "")) if isinstance(resp, dict) else ""
             avg_p = float(resp.get("avgPrice", ref_price) or ref_price) if isinstance(resp, dict) else ref_price
             exec_q = float(resp.get("executedQty", 0.0) or 0.0) if isinstance(resp, dict) else 0.0
+            fill_ts = self._extract_fill_ts_ms(resp)
             if exec_q <= 0.0 and ex_id:
                 try:
                     st = self.exchange.get_order_status(symbol, ex_id)
                     if isinstance(st, dict):
                         exec_q = float(st.get("executedQty", 0.0) or 0.0)
                         avg_p = float(st.get("avgPrice", avg_p) or avg_p)
+                        fill_ts = self._extract_fill_ts_ms(st) or fill_ts
                 except Exception:
                     pass
             if exec_q <= 0.0:
@@ -57,6 +74,7 @@ class BinanceExecutionEngine:
                 exchange_order_id=ex_id,
                 fill_price=avg_p,
                 filled_qty=exec_q,
+                fill_ts_ms=fill_ts,
             )
             return order
         except Exception as e:
@@ -106,6 +124,7 @@ class BinanceExecutionEngine:
                     exchange_order_id=ex_id,
                     fill_price=avg_p,
                     filled_qty=exec_q or qty,
+                    fill_ts_ms=self._extract_fill_ts_ms(resp),
                 )
                 return order
 
@@ -126,6 +145,7 @@ class BinanceExecutionEngine:
                         cur_s = str(st.get("status", "NEW")).upper()
                         cur_q = float(st.get("executedQty", exec_q) or exec_q)
                         cur_p = float(st.get("avgPrice", avg_p) or avg_p)
+                        cur_ts = self._extract_fill_ts_ms(st)
                         if cur_s == "FILLED":
                             self.oms.transition(
                                 order.client_order_id,
@@ -133,6 +153,7 @@ class BinanceExecutionEngine:
                                 exchange_order_id=ex_id,
                                 fill_price=cur_p,
                                 filled_qty=cur_q or qty,
+                                fill_ts_ms=cur_ts,
                             )
                             return order
                         if cur_s == "PARTIALLY_FILLED":
@@ -142,6 +163,7 @@ class BinanceExecutionEngine:
                                 exchange_order_id=ex_id,
                                 fill_price=cur_p,
                                 filled_qty=cur_q,
+                                fill_ts_ms=cur_ts,
                             )
                         if cur_s in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED"):
                             if cur_q > 0:
@@ -151,6 +173,7 @@ class BinanceExecutionEngine:
                                     exchange_order_id=ex_id,
                                     fill_price=cur_p,
                                     filled_qty=cur_q,
+                                    fill_ts_ms=cur_ts,
                                 )
                             else:
                                 self.oms.transition(
@@ -180,6 +203,7 @@ class BinanceExecutionEngine:
                     cur_s = str(st.get("status", "NEW")).upper()
                     cur_q = float(st.get("executedQty", order.filled_qty) or order.filled_qty)
                     cur_p = float(st.get("avgPrice", order.avg_fill_price or avg_p) or avg_p)
+                    cur_ts = self._extract_fill_ts_ms(st)
                     if cur_q > 0.0:
                         final_status = OrderStatus.FILLED if (cur_s == "FILLED" or cur_q >= qty) else OrderStatus.PARTIALLY_FILLED
                         self.oms.transition(
@@ -188,6 +212,7 @@ class BinanceExecutionEngine:
                             exchange_order_id=ex_id,
                             fill_price=cur_p,
                             filled_qty=cur_q,
+                            fill_ts_ms=cur_ts,
                         )
                         return order
                     if cur_s in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED"):

@@ -98,7 +98,9 @@ class SikanderEngine:
 
         # 8 & 9. PMS, Pre-Trade Risk, OMS, Hybrid EMS, Post-Trade
         trading_mode = str(getattr(config, "trading_mode", "paper")).lower()
-        init_bal = 0.0 if trading_mode in ("live", "testnet") else float(getattr(config, "sim_wallet_balance", 100.0))
+        init_bal = 0.0 if trading_mode in ("live", "testnet") else float(getattr(config, "sim_wallet_balance", 5.0))
+        if trading_mode == "paper" and isinstance(exchange, BinanceExchange):
+            exchange.enable_paper_mode(sim_balance=init_bal)
         self.pms = PortfolioManager(config=config, initial_balance=init_bal, db=self.db)
         self.risk_engine = IndependentRiskEngine(config=config, db=self.db)
         self.oms = OrderManager(db=self.db)
@@ -179,9 +181,17 @@ class SikanderEngine:
 
         if isinstance(evt, (DepthUpdateEvent, BookSnapshotEvent)):
             self.metrics.inc("book_updates")
+            if getattr(self.exchange, "_paper_mode", False) is True:
+                bb = self.market_data.book.best_bid
+                ba = self.market_data.book.best_ask
+                self.exchange.on_paper_book_update(
+                    self.symbol, bb[0] if bb else 0.0, ba[0] if ba else 0.0, evt.timestamp_ms
+                )
             micro = self.microstructure.on_book_update(self.market_data.book, now_ms=evt.timestamp_ms)
         elif isinstance(evt, TradeEvent):
             self.metrics.inc("trade_events")
+            if getattr(self.exchange, "_paper_mode", False) is True:
+                self.exchange.on_paper_market_trade(self.symbol, evt.price, evt.timestamp_ms)
             self.context.on_trade(evt)
             micro = self.microstructure.on_trade(evt, self.market_data.book if self.market_data.book.synced else None)
         elif isinstance(evt, CandleEvent):
@@ -610,6 +620,7 @@ class SikanderEngine:
 
             entry_filled = False
             try:
+                submit_wall_t0 = time.monotonic()
                 order = self.ems.submit_hybrid_entry(
                     symbol=self.symbol,
                     side=decision.side,
@@ -618,6 +629,7 @@ class SikanderEngine:
                     execution_mode=decision.execution_mode,
                     timeout_ms=int(getattr(self.config, "gtx_timeout_ms", 1500)),
                 )
+                wall_elapsed_ms = max(0, int((time.monotonic() - submit_wall_t0) * 1000))
                 if order.status == OrderStatus.UNKNOWN:
                     self._position_sync_needed = True
                     self.cooldown_until_ms = snap.timestamp_ms + 10_000
@@ -651,9 +663,18 @@ class SikanderEngine:
                     tick_size=self.tick,
                 )
 
-                # Persist complete active position state together BEFORE placing brackets
+                candidates_ts = [snap.timestamp_ms + wall_elapsed_ms]
+                book_ts_ms = self.market_data.book.last_event_ts_ms or 0
+                if book_ts_ms >= snap.timestamp_ms:
+                    candidates_ts.append(book_ts_ms)
+                order_fill_ts_ms = int(getattr(order, "fill_ts_ms", 0) or 0)
+                if snap.timestamp_ms <= order_fill_ts_ms <= snap.timestamp_ms + 86_400_000:
+                    candidates_ts.append(order_fill_ts_ms)
+                fill_ts_ms = max(candidates_ts)
+
+                # Persist complete active position state together BEFORE placing brackets (hold clock starts at fill)
                 self.entry_price = float(filled_price)
-                self.entry_ts_ms = snap.timestamp_ms
+                self.entry_ts_ms = fill_ts_ms
                 self.current_sl = targets.stop_loss
                 self.current_qty = float(filled_qty)
                 self.current_side = decision.side
@@ -689,6 +710,23 @@ class SikanderEngine:
                 if entry_filled and not self.in_trade:
                     self.cancel_all_algo_orders()
 
+    def _current_held_sec(self) -> float:
+        event_held_s = (
+            max(0.0, ((self.market_data.book.last_event_ts_ms or 0) - self.entry_ts_ms) / 1000.0)
+            if self.entry_ts_ms
+            else 0.0
+        )
+        wall_held_s = max(0.0, time.time() - self._opened_wall_ts) if self._opened_wall_ts > 0.0 else 0.0
+        return max(event_held_s, wall_held_s)
+
+    @staticmethod
+    def _calc_move_bps(side: Optional[str], entry_price: Optional[float], exit_price: Optional[float]) -> float:
+        if not side or not entry_price or entry_price <= 0 or not exit_price or exit_price <= 0:
+            return 0.0
+        if side == "BUY":
+            return ((exit_price - entry_price) / entry_price) * 10000.0
+        return ((entry_price - exit_price) / entry_price) * 10000.0
+
     def _clear_trade_state(self) -> None:
         self.in_trade = False
         self.entry_price = None
@@ -706,6 +744,8 @@ class SikanderEngine:
                 return
             close_side = "SELL" if self.current_side == "BUY" else "BUY"
             qty = self.current_qty
+            held_sec = self._current_held_sec()
+            move_bps = self._calc_move_bps(self.current_side, self.entry_price, exit_price)
             try:
                 self.ems.submit_reduce_only_exit(self.symbol, close_side, qty, exit_price)
                 self.cancel_all_algo_orders()
@@ -717,6 +757,7 @@ class SikanderEngine:
                     exit_reason=reason,
                     leverage=int(getattr(self.config, "leverage", 3)),
                     duration_candles=1,
+                    held_sec=held_sec,
                 )
                 self.ml_engine.record_outcome(self.current_prob, summary.net_pnl > 0)
                 self.metrics.inc("trades_closed")
@@ -735,6 +776,10 @@ class SikanderEngine:
                 # If position was already closed on exchange (e.g. -2022 ReduceOnly), clear local lock cleanly
                 if self.exchange.get_position(self.symbol) == 0.0:
                     self.cancel_all_algo_orders()
+                    log.info(
+                        f"[{self.symbol}] [Close] Reason={reason} (ALREADY_CLOSED) | "
+                        f"Held={held_sec:.1f}s | Move={move_bps:+.2f}bps"
+                    )
                     self._clear_trade_state()
 
     def cancel_all_algo_orders(self) -> None:
@@ -757,6 +802,8 @@ class SikanderEngine:
                             closed_side = self.current_side or "BUY"
                             closed_entry = self.entry_price or exit_p
                             closed_qty = self.current_qty or 0.0
+                            held_sec = self._current_held_sec()
+                            move_bps = self._calc_move_bps(closed_side, closed_entry, exit_p)
                             self.cancel_all_algo_orders()
                             if closed_qty > 0 and closed_entry > 0:
                                 summary = self.post_trade.reconcile_closed_position(
@@ -767,10 +814,16 @@ class SikanderEngine:
                                     exit_reason="BRACKET_TP_SL_OR_MANUAL",
                                     leverage=int(getattr(self.config, "leverage", 3)),
                                     duration_candles=1,
+                                    held_sec=held_sec,
                                 )
                                 self.ml_engine.record_outcome(self.current_prob, summary.net_pnl > 0)
                                 self.metrics.inc("trades_closed")
                                 self.metrics.inc("realized_net_pnl_usdt", summary.net_pnl)
+                            else:
+                                log.info(
+                                    f"[{self.symbol}] [Close] Reason=BRACKET_TP_SL_OR_MANUAL | "
+                                    f"Held={held_sec:.1f}s | Move={move_bps:+.2f}bps"
+                                )
                             self._clear_trade_state()
                         elif amt != 0.0 and (
                             not self.in_trade or not self.current_side or not self.current_qty or not self.entry_price
@@ -849,9 +902,10 @@ class SikanderEngine:
                 f"[{self.symbol}] Running --env prod with TRADING_MODE=paper! "
                 "Pass '--mode live' or set TRADING_MODE=live in environments/.env.prod(.local) for live Binance orders."
             )
-        if trading_mode in ("live", "testnet"):
+        if trading_mode in ("live", "testnet") or getattr(self.exchange, "_paper_mode", False) is True:
             self.exchange.set_leverage(symbol=self.symbol, leverage=self.config.leverage)
-            self._sync_equity_and_free_margin()
+            if trading_mode in ("live", "testnet"):
+                self._sync_equity_and_free_margin()
         self.preload_data()
 
         self.start_exec_worker()
@@ -896,6 +950,8 @@ class SikanderEngine:
                 if not flat_confirmed:
                     log.warning(f"[{self.symbol}] Shutdown position still non-zero after reduceOnly exit")
                 else:
+                    held_sec = self._current_held_sec()
+                    move_bps = self._calc_move_bps(self.current_side or close_side, self.entry_price, ref_price)
                     if self.in_trade and self.current_side and self.entry_price and self.current_qty:
                         try:
                             summary = self.post_trade.reconcile_closed_position(
@@ -906,11 +962,16 @@ class SikanderEngine:
                                 exit_reason="SHUTDOWN",
                                 leverage=int(getattr(self.config, "leverage", 3)),
                                 duration_candles=1,
+                                held_sec=held_sec,
                             )
                             self.metrics.inc("trades_closed")
                             self.metrics.inc("realized_net_pnl_usdt", summary.net_pnl)
                         except Exception as re:
                             log.warning(f"[{self.symbol}] Shutdown reconcile warning: {re}")
+                    else:
+                        log.info(
+                            f"[{self.symbol}] [Close] Reason=SHUTDOWN | Held={held_sec:.1f}s | Move={move_bps:+.2f}bps"
+                        )
                     self._clear_trade_state()
             elif amt == 0.0 and self.in_trade:
                 self._clear_trade_state()

@@ -24,6 +24,8 @@ class TestIntegrationEngine(unittest.TestCase):
         cfg = get_config("dev")
         cfg.record_ticks = True
         cfg.use_ml_filter = False
+        cfg.execution_log_path = ""
+        cfg.trade_features_path = ""
 
         mock_ex = MagicMock()
         mock_ex.get_symbol_filters.return_value = {"step": 0.001, "tick": 0.01, "min_notional": 5.0}

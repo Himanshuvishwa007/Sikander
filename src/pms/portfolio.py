@@ -34,6 +34,8 @@ class PortfolioManager:
         self.daily_start_balance = float(initial_balance)
         self.daily_anchor_date = datetime.now(timezone.utc).date()
         self.realized_pnl = 0.0
+        self.daily_realized_pnl_usdt: float = 0.0
+        self.consecutive_losses: int = 0
         self.total_trades = 0
         self.winning_trades = 0
 
@@ -44,6 +46,8 @@ class PortfolioManager:
             self.daily_anchor_date = current_date
             if self.current_balance > 0:
                 self.daily_start_balance = self.current_balance
+            self.daily_realized_pnl_usdt = 0.0
+            self.consecutive_losses = 0
             return True
         return False
 
@@ -72,11 +76,16 @@ class PortfolioManager:
                 )
 
     def record_closed_trade(self, net_pnl_usdt: float) -> None:
-        self.realized_pnl += float(net_pnl_usdt)
+        pnl = float(net_pnl_usdt)
+        self.realized_pnl += pnl
+        self.daily_realized_pnl_usdt += pnl
         self.total_trades += 1
-        if net_pnl_usdt > 0:
+        if pnl > 0:
             self.winning_trades += 1
-        self.current_balance = max(0.0, self.current_balance + net_pnl_usdt)
+            self.consecutive_losses = 0
+        elif pnl < 0:
+            self.consecutive_losses += 1
+        self.current_balance = max(0.0, self.current_balance + pnl)
         self.peak_equity = max(self.peak_equity, self.current_balance)
 
     @property

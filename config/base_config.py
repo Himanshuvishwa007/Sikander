@@ -80,6 +80,8 @@ class BaseConfig:
     conflict_edge_margin_bps: float = 2.0
     max_allowed_leverage: int = 10
     max_daily_loss_pct: float = 0.12
+    max_daily_loss_usdt: float = 0.5
+    max_consec_losses: int = 6
     max_drawdown_pct: float = 0.15
     max_position_notional_usdt: float = 50000.0
 
@@ -111,8 +113,10 @@ class BaseConfig:
     profit_lock_trigger_pct: float = 0.0015
     profit_lock_target_pct: float = 0.0008
 
-    # Data Storage (Research & Monitoring SQLite)
+    # Data Storage (Research & Monitoring SQLite / CSV Logs)
     db_path: str = "data/sikander.db"
+    execution_log_path: str = "data/execution_log.csv"
+    trade_features_path: str = "data/trade_features.csv"
 
     # Exchange Connectivity
     trading_mode: str = "paper"

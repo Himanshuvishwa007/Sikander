@@ -145,6 +145,8 @@ class TestInstitutionalArchitecture(unittest.TestCase):
         cfg.use_ml_filter = False
         cfg.record_ticks = True
         cfg.book_persist_interval_ms = 1000
+        cfg.execution_log_path = ""
+        cfg.trade_features_path = ""
 
         mock_ex = MagicMock()
         mock_ex.get_symbol_filters.return_value = {"step": 0.001, "tick": 0.01, "min_notional": 5.0}
@@ -232,6 +234,8 @@ class TestInstitutionalArchitecture(unittest.TestCase):
         cfg.use_ml_filter = False
         cfg.min_book_depth_usdt = 500.0
         cfg.gtx_timeout_ms = 0
+        cfg.execution_log_path = ""
+        cfg.trade_features_path = ""
 
         mock_ex.get_symbol_filters.return_value = {"step": 0.001, "tick": 0.01, "min_notional": 5.0}
         mock_ex.fetch_klines.return_value = [

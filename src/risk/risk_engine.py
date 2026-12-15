@@ -39,6 +39,8 @@ class IndependentRiskEngine:
         self.db = db
         self.max_leverage = int(getattr(config, "max_allowed_leverage", 10))
         self.max_daily_loss_pct = float(getattr(config, "max_daily_loss_pct", 0.12))
+        self.max_daily_loss_usdt = float(getattr(config, "max_daily_loss_usdt", 0.5))
+        self.max_consec_losses = int(getattr(config, "max_consec_losses", 6))
         self.max_drawdown_pct = float(getattr(config, "max_drawdown_pct", 0.15))
         self.max_position_notional_usdt = float(getattr(config, "max_position_notional_usdt", 50000.0))
         self.halted: bool = False
@@ -46,12 +48,32 @@ class IndependentRiskEngine:
         self.halt_reason: str = ""
 
     def reset_daily_halt(self) -> None:
-        """Clears a daily-loss circuit breaker at UTC midnight while preserving sticky max-drawdown halts."""
-        if self.halted and self.halt_code == "DAILY_LOSS_HALT":
-            log.info("[RISK] New UTC day detected — clearing DAILY_LOSS_HALT circuit breaker")
+        """Clears daily loss / consecutive-loss halts at UTC midnight while preserving sticky max-drawdown halts."""
+        if self.halted and self.halt_code in ("DAILY_LOSS_HALT", "DAILY_LOSS_USDT_HALT", "CONSEC_LOSSES_HALT"):
+            log.info(f"[RISK] New UTC day detected — clearing {self.halt_code} circuit breaker")
             self.halted = False
             self.halt_code = ""
             self.halt_reason = ""
+
+    def check_trade_loss_limits(
+        self,
+        symbol: str,
+        consecutive_losses: int = 0,
+        daily_realized_pnl_usdt: float = 0.0,
+    ) -> Optional[RiskCheckResult]:
+        if self.max_consec_losses > 0 and consecutive_losses >= self.max_consec_losses:
+            self.halted = True
+            self.halt_code = "CONSEC_LOSSES_HALT"
+            self.halt_reason = f"Consecutive losses limit reached ({consecutive_losses} >= {self.max_consec_losses})"
+            return self._veto(symbol, "CONSEC_LOSSES_HALT", self.halt_reason)
+        if self.max_daily_loss_usdt > 0 and (-daily_realized_pnl_usdt) > self.max_daily_loss_usdt:
+            self.halted = True
+            self.halt_code = "DAILY_LOSS_USDT_HALT"
+            self.halt_reason = (
+                f"Daily realized loss breached ({daily_realized_pnl_usdt:+.4f} USDT < -{self.max_daily_loss_usdt:.4f} USDT)"
+            )
+            return self._veto(symbol, "DAILY_LOSS_USDT_HALT", self.halt_reason)
+        return None
 
     def pre_trade_check(
         self,
@@ -70,6 +92,8 @@ class IndependentRiskEngine:
         book_depth_usdt: Optional[float] = None,
         expected_net_edge_bps: Optional[float] = None,
         cooldown_remaining_sec: float = 0.0,
+        consecutive_losses: int = 0,
+        daily_realized_pnl_usdt: float = 0.0,
     ) -> RiskCheckResult:
         """Executes hard pre-trade Position, Loss, Cooldown, and L2 Liquidity checks."""
         if self.halted:
@@ -86,6 +110,14 @@ class IndependentRiskEngine:
             self.halt_code = "DAILY_LOSS_HALT"
             self.halt_reason = f"Max daily loss breached ({daily_pnl_pct*100:.2f}% <= -{self.max_daily_loss_pct*100:.2f}%)"
             return self._veto(symbol, "DAILY_LOSS_HALT", self.halt_reason)
+
+        loss_veto = self.check_trade_loss_limits(
+            symbol=symbol,
+            consecutive_losses=consecutive_losses,
+            daily_realized_pnl_usdt=daily_realized_pnl_usdt,
+        )
+        if loss_veto is not None:
+            return loss_veto
 
         if in_trade or exchange_position != 0:
             return self._veto(symbol, "ALREADY_IN_POSITION", "Position already open")

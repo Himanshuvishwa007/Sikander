@@ -35,6 +35,8 @@ class DevConfig(BaseConfig):
         cfg.min_net_edge_bps = float(env.get("MIN_NET_EDGE_BPS", str(cfg.min_net_edge_bps)))
         cfg.max_allowed_leverage = int(env.get("MAX_ALLOWED_LEVERAGE", "10"))
         cfg.max_daily_loss_pct = float(env.get("MAX_DAILY_LOSS_PCT", "0.12"))
+        cfg.max_daily_loss_usdt = float(env.get("MAX_DAILY_LOSS_USDT", str(cfg.max_daily_loss_usdt)))
+        cfg.max_consec_losses = int(env.get("MAX_CONSEC_LOSSES", str(cfg.max_consec_losses)))
         cfg.max_drawdown_pct = float(env.get("MAX_DRAWDOWN_PCT", "0.15"))
 
         cfg.use_ml_filter = env.get("USE_ML_FILTER", "true").lower() in ("true", "1", "yes")

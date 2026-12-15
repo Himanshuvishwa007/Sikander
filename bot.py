@@ -12,6 +12,7 @@ import signal
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from config import get_config
+from scripts.check_live_gate import check_live_gate
 from src.exchange import BinanceExchange
 from src.engine import SikanderEngine
 from src.ml.lgbm_engine import LightGBMMetaEngine
@@ -38,6 +39,8 @@ def parse_args():
                         help="Calibrated LightGBM threshold override")
     parser.add_argument("--feed", type=str, default=None, choices=["auto", "ws", "rest"],
                         help="Market data feed override")
+    parser.add_argument("--override-gate", action="store_true",
+                        help="Allow TRADING_MODE=live startup even if validation gate fails (logs WARNING)")
     return parser.parse_args()
 
 
@@ -55,6 +58,22 @@ def main():
         config.ml_confidence_threshold = args.threshold
     if args.feed:
         config.data_feed = args.feed
+
+    gate_overridden = False
+    gate_override_reason = ""
+    if str(config.trading_mode).lower() == "live":
+        gate_ok, gate_msg = check_live_gate(config)
+        if not gate_ok:
+            if not getattr(args, "override_gate", False):
+                log.error(f"LIVE START GATE FAILED — refusing to start: {gate_msg}")
+                sys.exit(2)
+            gate_overridden = True
+            gate_override_reason = gate_msg
+            log.warning("=" * 80)
+            log.warning(f" LIVE START GATE OVERRIDDEN (--override-gate): {gate_msg}")
+            log.warning("=" * 80)
+        else:
+            log.info(gate_msg)
 
     symbol = config.symbols[0]
     log.info("=" * 80)
@@ -85,6 +104,8 @@ def main():
         config=config,
         exchange=exchange,
         ml_engine=ml_engine,
+        gate_overridden=gate_overridden,
+        gate_override_reason=gate_override_reason,
     )
 
     shutting_down = {"active": False}
@@ -100,7 +121,11 @@ def main():
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
-    engine.start()
+    try:
+        engine.start()
+    except RuntimeError as e:
+        log.error(f"Fatal startup/runtime error: {e}")
+        sys.exit(2)
 
 
 if __name__ == "__main__":

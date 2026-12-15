@@ -415,6 +415,50 @@ class BinanceExchange:
             log.warning(f"[{symbol}] get_price error: {e}")
             return None
 
+    def get_server_time(self) -> Optional[int]:
+        """Returns Binance Futures server epoch time in ms (public endpoint)."""
+        try:
+            res = self.client.futures_time()
+            if isinstance(res, dict) and res.get("serverTime") is not None:
+                return int(res["serverTime"])
+        except Exception as e:
+            log.warning(f"get_server_time error: {e}")
+        return None
+
+    def get_position_mode(self) -> Optional[Dict[str, Any]]:
+        """Returns {'dualSidePosition': bool} for One-Way (False) vs Hedge Mode (True)."""
+        if getattr(self, "_paper_mode", False) is True:
+            return {"dualSidePosition": False}
+        try:
+            res = self.client.futures_get_position_mode()
+            return res if isinstance(res, dict) else None
+        except Exception as e:
+            log.warning(f"get_position_mode error: {e}")
+            return None
+
+    def get_margin_mode(self, symbol: str) -> str:
+        """Returns combined symbol marginType + account Single/Multi-Assets mode string."""
+        if getattr(self, "_paper_mode", False) is True:
+            return "CROSS / SINGLE_ASSET (PAPER)"
+        margin_type = "UNKNOWN"
+        asset_mode = "UNKNOWN"
+        try:
+            positions = self.client.futures_position_information(symbol=symbol)
+            for p in positions or []:
+                mt = p.get("marginType")
+                if mt:
+                    margin_type = str(mt).upper()
+                    break
+        except Exception as e:
+            log.warning(f"[{symbol}] get_margin_mode position error: {e}")
+        try:
+            acc = self.client.futures_account()
+            if isinstance(acc, dict) and "multiAssetsMargin" in acc:
+                asset_mode = "MULTI_ASSET" if bool(acc.get("multiAssetsMargin")) else "SINGLE_ASSET"
+        except Exception as e:
+            log.warning(f"[{symbol}] get_margin_mode account error: {e}")
+        return f"{margin_type} / {asset_mode}"
+
     def fetch_klines(self, symbol: str, interval: str, limit: int = 288) -> List[List]:
         """Fetches historical klines for indicator preloading."""
         return self.client.futures_klines(symbol=symbol, interval=interval, limit=limit)

@@ -50,7 +50,9 @@ class BinanceExecutionEngine:
         )
         self.oms.transition(order.client_order_id, OrderStatus.SUBMITTED)
         try:
+            order.send_ts_ms = int(time.time() * 1000)
             resp = self.exchange.create_market_order(symbol=symbol, side=side, qty=qty)
+            order.ack_ts_ms = int(time.time() * 1000)
             ex_id = str(resp.get("orderId", "")) if isinstance(resp, dict) else ""
             avg_p = float(resp.get("avgPrice", ref_price) or ref_price) if isinstance(resp, dict) else ref_price
             exec_q = float(resp.get("executedQty", 0.0) or 0.0) if isinstance(resp, dict) else 0.0
@@ -109,9 +111,11 @@ class BinanceExecutionEngine:
         self.oms.transition(order.client_order_id, OrderStatus.SUBMITTED)
 
         try:
+            order.send_ts_ms = int(time.time() * 1000)
             resp = self.exchange.create_limit_order(
                 symbol=symbol, side=side, qty=qty, price=limit_price, time_in_force="GTX"
             )
+            order.ack_ts_ms = int(time.time() * 1000)
             ex_id = str(resp.get("orderId", "")) if isinstance(resp, dict) else ""
             status_str = str(resp.get("status", "NEW")).upper() if isinstance(resp, dict) else "NEW"
             exec_q = float(resp.get("executedQty", 0.0) or 0.0) if isinstance(resp, dict) else 0.0
@@ -256,15 +260,20 @@ class BinanceExecutionEngine:
         )
         self.oms.transition(order.client_order_id, OrderStatus.SUBMITTED)
         try:
+            order.send_ts_ms = int(time.time() * 1000)
             resp = self.exchange.create_market_order(symbol=symbol, side=side, qty=qty, reduce_only=True)
+            order.ack_ts_ms = int(time.time() * 1000)
             ex_id = str(resp.get("orderId", "")) if isinstance(resp, dict) else ""
             avg_p = float(resp.get("avgPrice", ref_price) or ref_price) if isinstance(resp, dict) else ref_price
+            exec_q = float(resp.get("executedQty", qty) or qty) if isinstance(resp, dict) else qty
+            fill_ts = self._extract_fill_ts_ms(resp) or order.ack_ts_ms
             self.oms.transition(
                 order.client_order_id,
                 OrderStatus.FILLED,
                 exchange_order_id=ex_id,
                 fill_price=avg_p,
-                filled_qty=qty,
+                filled_qty=exec_q or qty,
+                fill_ts_ms=fill_ts,
             )
             return order
         except Exception as e:

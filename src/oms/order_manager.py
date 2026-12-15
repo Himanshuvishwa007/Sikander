@@ -40,6 +40,8 @@ class ManagedOrder:
     filled_qty: float = 0.0
     avg_fill_price: Optional[float] = None
     time_in_force: str = "GTC"
+    send_ts_ms: Optional[int] = None
+    ack_ts_ms: Optional[int] = None
     fill_ts_ms: Optional[int] = None
 
 
@@ -91,6 +93,8 @@ class OrderManager:
         fill_price: Optional[float] = None,
         filled_qty: Optional[float] = None,
         fill_ts_ms: Optional[int] = None,
+        send_ts_ms: Optional[int] = None,
+        ack_ts_ms: Optional[int] = None,
     ) -> ManagedOrder:
         order = self.orders[client_order_id]
         order.status = new_status
@@ -103,6 +107,10 @@ class OrderManager:
             order.filled_qty = float(filled_qty)
         elif new_status == OrderStatus.FILLED and order.filled_qty <= 0:
             order.filled_qty = order.quantity
+        if send_ts_ms is not None and send_ts_ms > 0:
+            order.send_ts_ms = int(send_ts_ms)
+        if ack_ts_ms is not None and ack_ts_ms > 0:
+            order.ack_ts_ms = int(ack_ts_ms)
         if fill_ts_ms is not None and fill_ts_ms > 0:
             order.fill_ts_ms = int(fill_ts_ms)
         self._persist(order)
